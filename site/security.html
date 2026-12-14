@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Privacy &amp; Safety — Roshi's LinkedIn MCP</title>
+  <link rel="icon" type="image/png" href="assets/logo.png" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="index.html">
+        <img src="assets/logo.png" alt="Roshi LinkedIn MCP" />
+        <span>Roshi's LinkedIn MCP</span>
+      </a>
+      <nav class="links">
+        <a href="index.html">Overview</a>
+        <a href="surfaces.html">Surfaces &amp; Bridge</a>
+        <a href="tools.html">Tools &amp; CLI</a>
+        <a class="active" href="security.html">Privacy &amp; Safety</a>
+        <a href="https://github.com/RIAEvangelist/roshi-linkedin-mcp" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <h1>Privacy, Security &amp; Ethical Guardrails</h1>
+    <p class="lead">Designed from day one for 100% local ownership, explicit human confirmation, and zero credential leakage.</p>
+
+    <section class="panel">
+      <h2>Safety Invariants</h2>
+      <ul>
+        <li><strong>Dry-Run Preview First:</strong> Every post, comment, or message defaults to <code>dry_run=True</code>, staging a local preview draft until you explicitly pass <code>dry_run=False, confirm=True</code>.</li>
+        <li><strong>Zero Password Collection &amp; No Checkpoint Bypass:</strong> Uses your real signed-in browser via TWiN's Bridge MV3. If LinkedIn asks for sign-in, 2FA, or verification, the MCP pauses cleanly and alerts you.</li>
+        <li><strong>CLI-Lockable Privacy Policy:</strong> Lock <code>read_only_mode</code>, ignore lists (contacts, companies, threads, keywords), and regex redaction rules via <code>roshi-linkedin-cli policy lock</code> so no AI agent can weaken them.</li>
+        <li><strong>DPAPI / Authenticated Secret Encryption:</strong> Optional official LinkedIn OAuth2 tokens are encrypted at rest outside source repositories and automatically redacted from outputs.</li>
+        <li><strong>Local-Only Default + Authenticated Intranet Opt-In:</strong> Binds strictly to <code>127.0.0.1</code> behind <code>https://roshi.linkedin.local/</code>. Opt-in LAN access enforces Bearer tokens and read-only guest permissions.</li>
+      </ul>
+    </section>
+  </main>
+
+  <footer class="footer">
+    MIT © <a href="https://github.com/RIAEvangelist">RIAEvangelist (Roshi)</a> ·
+    <a href="https://github.com/RIAEvangelist/roshi-linkedin-mcp">GitHub Repository</a>
+  </footer>
+</body>
+</html>

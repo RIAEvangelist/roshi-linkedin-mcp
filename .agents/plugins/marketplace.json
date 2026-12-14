@@ -1,0 +1,11 @@
+{
+  "name": "roshi-linkedin-mcp",
+  "plugins": [
+    {
+      "name": "roshi-linkedin-mcp",
+      "version": "0.1.0",
+      "description": "100% local LinkedIn MCP powered by TWiN's Bridge MV3 — Profile, Feed & Posts, Messaging, Connections, Jobs & Analytics.",
+      "source": "."
+    }
+  ]
+}

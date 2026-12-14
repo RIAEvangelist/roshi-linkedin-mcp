@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MCP Tools &amp; CLI — Roshi's LinkedIn MCP</title>
+  <link rel="icon" type="image/png" href="assets/logo.png" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="index.html">
+        <img src="assets/logo.png" alt="Roshi LinkedIn MCP" />
+        <span>Roshi's LinkedIn MCP</span>
+      </a>
+      <nav class="links">
+        <a href="index.html">Overview</a>
+        <a href="surfaces.html">Surfaces &amp; Bridge</a>
+        <a class="active" href="tools.html">Tools &amp; CLI</a>
+        <a href="security.html">Privacy &amp; Safety</a>
+        <a href="https://github.com/RIAEvangelist/roshi-linkedin-mcp" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <h1>MCP Tools, Multi-AI Setup &amp; CLI</h1>
+    <p class="lead">Zero vendor lock-in: works identically in Hermes, OpenClaw, goose, Cline, Continue, VS Code / Copilot, Antigravity, Claude Code, Codex, and standalone scripts.</p>
+
+    <section class="panel">
+      <h2>Standard MCP Server Config</h2>
+      <pre><code>{
+  "mcpServers": {
+    "roshi-linkedin-mcp": {
+      "command": "python",
+      "args": ["/path/to/roshi-linkedin-mcp/bootstrap_mcp.py"]
+    }
+  }
+}</code></pre>
+    </section>
+
+    <section class="panel">
+      <h2>Core MCP Tools</h2>
+      <ul>
+        <li><code>linkedin_doctor</code> — Inspect TWiN's Bridge, vault stats, privacy policy, and Roshi ecosystem status.</li>
+        <li><code>connect_linkedin_browser</code> — Attach cleanly to signed-in Chrome/Edge LinkedIn session via TWiN's Bridge MV3.</li>
+        <li><code>sync_linkedin_surface</code> / <code>inspect_linkedin_profile</code> — Read-only live extraction into SQLite FTS5.</li>
+        <li><code>search_linkedin_vault</code> / <code>list_conversations</code> / <code>get_conversation_messages</code> / <code>list_posts</code> / <code>list_connections</code> / <code>list_jobs</code> / <code>list_notifications</code> / <code>get_analytics_summary</code> — Policy-enforced local queries.</li>
+        <li><code>publish_linkedin_post</code> / <code>comment_on_linkedin_post</code> / <code>send_linkedin_message</code> — Always default to <code>dry_run=True</code> preview before explicit <code>dry_run=False, confirm=True</code>.</li>
+        <li><code>import_linkedin_data_export</code> / <code>export_linkedin_archive</code> — Offline LinkedIn ZIP/CSV ingestion and SHA-256 verified export bundles.</li>
+        <li><code>manage_drafts</code> / <code>manage_watch_rules</code> / <code>manage_privacy_policy</code> / <code>manage_hosting</code> / <code>open_dashboard</code>.</li>
+      </ul>
+    </section>
+
+    <section id="studio" class="panel">
+      <h2>Standalone CLI &amp; Studio</h2>
+      <pre><code>roshi-linkedin-cli doctor
+roshi-linkedin-cli connect
+roshi-linkedin-cli sync messaging
+roshi-linkedin-cli search "AI architecture"
+roshi-linkedin-cli export
+roshi-linkedin-cli hosting open-dashboard
+roshi-linkedin-cli policy lock</code></pre>
+    </section>
+  </main>
+
+  <footer class="footer">
+    MIT © <a href="https://github.com/RIAEvangelist">RIAEvangelist (Roshi)</a> ·
+    <a href="https://github.com/RIAEvangelist/roshi-linkedin-mcp">GitHub Repository</a>
+  </footer>
+</body>
+</html>

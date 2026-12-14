@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Surfaces &amp; TWiN's Bridge — Roshi's LinkedIn MCP</title>
+  <link rel="icon" type="image/png" href="assets/logo.png" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="index.html">
+        <img src="assets/logo.png" alt="Roshi LinkedIn MCP" />
+        <span>Roshi's LinkedIn MCP</span>
+      </a>
+      <nav class="links">
+        <a href="index.html">Overview</a>
+        <a class="active" href="surfaces.html">Surfaces &amp; Bridge</a>
+        <a href="tools.html">Tools &amp; CLI</a>
+        <a href="security.html">Privacy &amp; Safety</a>
+        <a href="https://github.com/RIAEvangelist/roshi-linkedin-mcp" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <h1>LinkedIn Surfaces &amp; TWiN's Bridge MV3</h1>
+    <p class="lead">One local SHA-256 SQLite FTS5 vault unifying live TWiN's Bridge sessions, optional official LinkedIn REST API credentials, and offline LinkedIn Data Export archives.</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Surface</th><th>Live TWiN's Bridge</th><th>Official REST API</th><th>Offline Export</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>Feed &amp; Posts</strong></td><td>Home feed, recent activity, post reactions, dry-run posting &amp; comments</td><td><code>/rest/posts</code> publishing</td><td><code>Shares.csv</code>, <code>Comments.csv</code></td></tr>
+          <tr><td><strong>Messaging</strong></td><td>Threads, message bubbles, dry-run DMs</td><td>—</td><td><code>messages.csv</code></td></tr>
+          <tr><td><strong>Profile &amp; Company Pages</strong></td><td>Member &amp; Company Page inspector, Company Page posts</td><td><code>/v2/userinfo</code></td><td><code>Profile.csv</code></td></tr>
+          <tr><td><strong>My Network</strong></td><td>Connections &amp; invitations sync</td><td>—</td><td><code>Connections.csv</code>, <code>Invitations.csv</code></td></tr>
+          <tr><td><strong>Jobs &amp; Notifications</strong></td><td>Saved, applied &amp; recommended jobs + notification feed</td><td>—</td><td><code>Job Applications.csv</code>, <code>Saved Jobs.csv</code></td></tr>
+          <tr><td><strong>Creator Analytics</strong></td><td>Impressions, profile viewers, search appearances</td><td>—</td><td>Local snapshot history</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <section id="importer" class="panel">
+      <h2>Offline LinkedIn Data Export Importer</h2>
+      <p>Download your archive from LinkedIn Settings → Data Privacy → <em>Get a copy of your data</em>, then run:</p>
+      <pre><code>roshi-linkedin-cli import ~/Downloads/Basic_LinkedInDataExport.zip</code></pre>
+      <p>Automatically skips LinkedIn's multi-line <code>Notes:</code> preamble in <code>Connections.csv</code>, computes SHA-256 content hashes, and indexes every record in SQLite FTS5.</p>
+    </section>
+  </main>
+
+  <footer class="footer">
+    MIT © <a href="https://github.com/RIAEvangelist">RIAEvangelist (Roshi)</a> ·
+    <a href="https://github.com/RIAEvangelist/roshi-linkedin-mcp">GitHub Repository</a>
+  </footer>
+</body>
+</html>
