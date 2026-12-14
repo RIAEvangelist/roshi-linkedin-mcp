@@ -61,6 +61,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_pol = sub.add_parser("policy", help="Inspect or lock/unlock the local LinkedIn privacy policy")
     p_pol.add_argument("action", choices=["show", "lock", "unlock", "read-only-on", "read-only-off"])
 
+    p_sched = sub.add_parser("schedule", help="Manage delayed/scheduled LinkedIn posts")
+    p_sched.add_argument("action", choices=["list", "due", "run-due", "cancel"])
+    p_sched.add_argument("--id", dest="schedule_id", default="")
+
+    p_vid = sub.add_parser("video", help="Stage or publish a native LinkedIn video post (dry-run by default)")
+    p_vid.add_argument("video_path", help="Path to local video (.mp4/.mov/.webm)")
+    p_vid.add_argument("--body", default="")
+    p_vid.add_argument("--title", default="")
+    p_vid.add_argument("--thumbnail", default="")
+    p_vid.add_argument("--captions", default="")
+    p_vid.add_argument("--schedule-at", default="")
+    p_vid.add_argument("--schedule-mode", choices=["native", "local_queue"], default="native")
+    p_vid.add_argument("--confirm", action="store_true", help="Actually upload & publish/schedule (otherwise dry-run)")
+
+    p_art = sub.add_parser("article", help="Stage or create a long-form LinkedIn Article from Markdown (dry-run by default)")
+    p_art.add_argument("title", help="Article headline")
+    p_art.add_argument("--markdown-file", required=True, help="Path to Markdown body file")
+    p_art.add_argument("--cover", default="", help="Optional cover image path")
+    p_art.add_argument("--newsletter", default="")
+    p_art.add_argument("--publish-now", action="store_true", help="Publish immediately instead of saving as LinkedIn draft")
+    p_art.add_argument("--confirm", action="store_true", help="Execute live via TWiN's Bridge (otherwise dry-run)")
+
     p_host = sub.add_parser("hosting", help="Manage Local-Only / Intranet hosting and Studio dashboard")
     p_host.add_argument(
         "action",
@@ -129,6 +151,49 @@ def main(argv: list[str] | None = None) -> int:
             pol.read_only_mode = False
             pol = save_policy(pol, from_cli=True)
         return _out(pol.to_dict())
+
+    if args.cmd == "schedule":
+        ctrl = LinkedInBrowserController(vault=vault)
+        if args.action == "due":
+            return _out(ctrl.run_due_scheduled_posts(dry_run=True))
+        if args.action == "run-due":
+            return _out(ctrl.run_due_scheduled_posts(dry_run=False))
+        if args.action == "cancel":
+            return _out({"cancelled": vault.cancel_scheduled_post(args.schedule_id), "schedule_id": args.schedule_id})
+        return _out({"scheduled_posts": vault.list_scheduled_posts()})
+
+    if args.cmd == "video":
+        ctrl = LinkedInBrowserController(vault=vault)
+        return _out(
+            ctrl.upload_video_post(
+                video_path=args.video_path,
+                body=args.body,
+                video_title=args.title,
+                thumbnail_path=args.thumbnail,
+                captions_srt_path=args.captions,
+                schedule_at=args.schedule_at,
+                schedule_mode=args.schedule_mode,
+                dry_run=not args.confirm,
+                confirm=bool(args.confirm),
+            )
+        )
+
+    if args.cmd == "article":
+        from pathlib import Path
+
+        md = Path(args.markdown_file).expanduser().read_text(encoding="utf-8")
+        ctrl = LinkedInBrowserController(vault=vault)
+        return _out(
+            ctrl.publish_article(
+                title=args.title,
+                body_markdown=md,
+                cover_image_path=args.cover,
+                newsletter_name=args.newsletter,
+                save_as_linkedin_draft=not args.publish_now,
+                dry_run=not args.confirm,
+                confirm=bool(args.confirm),
+            )
+        )
 
     if args.cmd == "hosting":
         if args.action == "status":

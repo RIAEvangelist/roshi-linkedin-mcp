@@ -229,10 +229,14 @@ def publish_linkedin_post(
     media_paths: list[str] | None = None,
     company_page_url: str = "",
     author_urn: str = "",
+    schedule_at: str = "",
+    schedule_mode: str = "native",
     dry_run: bool = True,
     confirm: bool = False,
 ) -> str:
-    """Publish a LinkedIn post via TWiN's Bridge ('browser') or Official REST API ('linkedin_api'). ALWAYS defaults to dry_run=True preview; requires dry_run=False and confirm=True."""
+    """Publish or schedule (delayed post) a LinkedIn post via TWiN's Bridge ('browser') or Official REST API ('linkedin_api').
+    Set `schedule_at` (ISO-8601, e.g. '2026-12-20T09:30:00') with `schedule_mode='native'|'local_queue'` for delayed posts.
+    ALWAYS defaults to dry_run=True preview; requires dry_run=False and confirm=True."""
     if mode.strip().lower() == "linkedin_api":
         if not account_id:
             raise ValueError("account_id is required for mode='linkedin_api'.")
@@ -252,10 +256,95 @@ def publish_linkedin_post(
             visibility=visibility,
             media_paths=media_paths,
             company_page_url=company_page_url,
+            schedule_at=schedule_at,
+            schedule_mode=schedule_mode,
             dry_run=dry_run,
             confirm=confirm,
         )
     )
+
+
+@mcp.tool()
+def upload_linkedin_video_post(
+    video_path: str,
+    body: str = "",
+    video_title: str = "",
+    thumbnail_path: str = "",
+    captions_srt_path: str = "",
+    visibility: str = "ANYONE",
+    company_page_url: str = "",
+    schedule_at: str = "",
+    schedule_mode: str = "native",
+    upload_timeout_sec: int = 180,
+    dry_run: bool = True,
+    confirm: bool = False,
+) -> str:
+    """Upload a native LinkedIn video post via TWiN's Bridge (supports large files >50 MB, optional .srt captions, custom thumbnail, and delayed scheduling via schedule_at).
+    ALWAYS defaults to dry_run=True preview; requires dry_run=False and confirm=True."""
+    return _json(
+        _BROWSER.upload_video_post(
+            video_path=video_path,
+            body=body,
+            video_title=video_title,
+            thumbnail_path=thumbnail_path,
+            captions_srt_path=captions_srt_path,
+            visibility=visibility,
+            company_page_url=company_page_url,
+            schedule_at=schedule_at,
+            schedule_mode=schedule_mode,
+            upload_timeout_sec=upload_timeout_sec,
+            dry_run=dry_run,
+            confirm=confirm,
+        )
+    )
+
+
+@mcp.tool()
+def publish_linkedin_article(
+    title: str,
+    body_markdown: str,
+    cover_image_path: str = "",
+    newsletter_name: str = "",
+    publish_commentary: str = "",
+    save_as_linkedin_draft: bool = True,
+    dry_run: bool = True,
+    confirm: bool = False,
+) -> str:
+    """Create or publish a long-form LinkedIn Article (or Newsletter edition) via TWiN's Bridge (`/article/new/`).
+    Converts Markdown to rich HTML cleanly, uploads optional cover image, and defaults to `save_as_linkedin_draft=True` + `dry_run=True`."""
+    return _json(
+        _BROWSER.publish_article(
+            title=title,
+            body_markdown=body_markdown,
+            cover_image_path=cover_image_path,
+            newsletter_name=newsletter_name,
+            publish_commentary=publish_commentary,
+            save_as_linkedin_draft=save_as_linkedin_draft,
+            dry_run=dry_run,
+            confirm=confirm,
+        )
+    )
+
+
+@mcp.tool()
+def manage_scheduled_posts(
+    action: str = "list",
+    schedule_id: str = "",
+    status: str | None = None,
+    schedule_mode: str | None = None,
+    dry_run: bool = True,
+) -> str:
+    """Manage scheduled/delayed LinkedIn posts (action='list' | 'due' | 'run_due' | 'cancel')."""
+    act = action.strip().lower()
+    if act == "due":
+        return _json(_BROWSER.run_due_scheduled_posts(dry_run=True))
+    if act == "run_due":
+        return _json(_BROWSER.run_due_scheduled_posts(dry_run=dry_run))
+    if act == "cancel":
+        if not schedule_id:
+            raise ValueError("schedule_id is required for action='cancel'.")
+        return _json({"cancelled": _VAULT.cancel_scheduled_post(schedule_id), "schedule_id": schedule_id})
+    return _json({"scheduled_posts": _VAULT.list_scheduled_posts(status=status, schedule_mode=schedule_mode)})
 
 
 @mcp.tool()

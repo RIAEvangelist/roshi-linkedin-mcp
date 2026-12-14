@@ -13,8 +13,12 @@ Follows Roshi's `roshi-google-web-signin.md` & `mcp-auth-attention.md` standards
 
 from __future__ import annotations
 
+import datetime as dt
+import html
 import json
 import os
+import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +42,165 @@ from .vault import LinkedInVault
 AUTH_PREFS_FILENAME = "auth_preferences.json"
 
 _LINKEDIN_PREFIXES = ["https://www.linkedin.com/", "https://linkedin.com/"]
+_VIDEO_EXTS = (".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v")
+_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
+_CAPTION_EXTS = (".srt",)
+
+
+def parse_schedule_datetime(schedule_at: str, *, allow_past: bool = False) -> dict[str, Any]:
+    """Parse and validate an ISO-8601 or `YYYY-MM-DD HH:MM` schedule timestamp for LinkedIn."""
+    raw = str(schedule_at or "").strip()
+    if not raw:
+        raise ValueError("schedule_at cannot be empty.")
+    norm = raw.replace(" ", "T") if "T" not in raw and " " in raw else raw
+    if norm.endswith("Z"):
+        norm = norm[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(norm)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid schedule_at {schedule_at!r}. Use ISO-8601 format like '2026-12-20T09:30:00' or '2026-12-20 09:30'."
+        ) from exc
+
+    local_tz = dt.datetime.now().astimezone().tzinfo or dt.timezone.utc
+    if parsed.tzinfo is None:
+        local_dt = parsed.replace(tzinfo=local_tz)
+    else:
+        local_dt = parsed.astimezone(local_tz)
+    utc_dt = local_dt.astimezone(dt.timezone.utc)
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    lead_minutes = (utc_dt - now_utc).total_seconds() / 60.0
+    if not allow_past and lead_minutes < 1.0:
+        raise ValueError(f"schedule_at {schedule_at!r} must be in the future (got {lead_minutes:.1f} minutes from now).")
+
+    advisory = ""
+    if lead_minutes < 60.0:
+        advisory = (
+            "LinkedIn's native scheduler typically requires at least 1 hour of lead time. "
+            "Use schedule_mode='local_queue' for shorter delays."
+        )
+    return {
+        "iso_utc": utc_dt.isoformat(),
+        "iso_local": local_dt.isoformat(),
+        "date_us": local_dt.strftime("%m/%d/%Y"),
+        "date_iso": local_dt.strftime("%Y-%m-%d"),
+        "time_12h": local_dt.strftime("%I:%M %p").lstrip("0"),
+        "time_24h": local_dt.strftime("%H:%M"),
+        "lead_minutes": round(lead_minutes, 1),
+        "advisory": advisory,
+    }
+
+
+def validate_media_file(
+    path_str: str,
+    *,
+    allowed_exts: tuple[str, ...],
+    max_mb: float,
+    label: str = "media",
+) -> dict[str, Any]:
+    """Validate a local media/video/image/caption file exists and meets LinkedIn constraints."""
+    p = Path(str(path_str or "").strip()).expanduser().resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"{label} file not found: {p}")
+    ext = p.suffix.lower()
+    if allowed_exts and ext not in allowed_exts:
+        raise ValueError(f"Unsupported {label} extension {ext!r}. Supported: {', '.join(allowed_exts)}")
+    size_bytes = p.stat().st_size
+    size_mb = round(size_bytes / (1024.0 * 1024.0), 2)
+    if size_bytes <= 0:
+        raise ValueError(f"{label} file is empty: {p}")
+    if size_mb > max_mb:
+        raise ValueError(f"{label} file is {size_mb} MB, exceeding LinkedIn's {max_mb} MB limit.")
+    return {
+        "path": str(p),
+        "name": p.name,
+        "ext": ext,
+        "size_bytes": size_bytes,
+        "size_mb": size_mb,
+    }
+
+
+def _inline_md_to_html(text: str) -> str:
+    escaped = html.escape(text, quote=False)
+
+    def _link_repl(m: re.Match[str]) -> str:
+        label = m.group(1)
+        url = m.group(2).strip()
+        if not re.match(r"^https?://", url, flags=re.IGNORECASE):
+            return label
+        safe_url = html.escape(url, quote=True)
+        return f'<a href="{safe_url}" target="_blank" rel="noopener">{label}</a>'
+
+    escaped = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", _link_repl, escaped)
+    escaped = re.sub(r"`([^`]+)`", r"<code>\1</code>", escaped)
+    escaped = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", escaped)
+    escaped = re.sub(r"\*([^*]+)\*", r"<em>\1</em>", escaped)
+    return escaped
+
+
+def markdown_to_linkedin_article_html(markdown_text: str) -> str:
+    """Convert Markdown article content cleanly into safe rich HTML for LinkedIn's Article editor."""
+    lines = str(markdown_text or "").replace("\r\n", "\n").split("\n")
+    out: list[str] = []
+    in_code = False
+    code_buf: list[str] = []
+    list_tag: str | None = None
+
+    def _close_list() -> None:
+        nonlocal list_tag
+        if list_tag:
+            out.append(f"</{list_tag}>")
+            list_tag = None
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            _close_list()
+            if in_code:
+                out.append(f"<pre><code>{html.escape(chr(10).join(code_buf))}</code></pre>")
+                code_buf.clear()
+                in_code = False
+            else:
+                in_code = True
+            continue
+        if in_code:
+            code_buf.append(line)
+            continue
+        if not stripped:
+            _close_list()
+            continue
+        if stripped.startswith("### "):
+            _close_list()
+            out.append(f"<h3>{_inline_md_to_html(stripped[4:].strip())}</h3>")
+        elif stripped.startswith("## "):
+            _close_list()
+            out.append(f"<h2>{_inline_md_to_html(stripped[3:].strip())}</h2>")
+        elif stripped.startswith("# "):
+            _close_list()
+            out.append(f"<h1>{_inline_md_to_html(stripped[2:].strip())}</h1>")
+        elif stripped.startswith("> "):
+            _close_list()
+            out.append(f"<blockquote><p>{_inline_md_to_html(stripped[2:].strip())}</p></blockquote>")
+        elif re.match(r"^[-*+]\s+", stripped):
+            if list_tag != "ul":
+                _close_list()
+                list_tag = "ul"
+                out.append("<ul>")
+            out.append(f"<li>{_inline_md_to_html(re.sub(r'^[-*+]\s+', '', stripped))}</li>")
+        elif re.match(r"^\d+\.\s+", stripped):
+            if list_tag != "ol":
+                _close_list()
+                list_tag = "ol"
+                out.append("<ol>")
+            out.append(f"<li>{_inline_md_to_html(re.sub(r'^\d+\.\s+', '', stripped))}</li>")
+        else:
+            _close_list()
+            out.append(f"<p>{_inline_md_to_html(stripped)}</p>")
+
+    if in_code and code_buf:
+        out.append(f"<pre><code>{html.escape(chr(10).join(code_buf))}</code></pre>")
+    _close_list()
+    return "\n".join(out)
 _LOGIN_URL_HINTS = (
     "/login",
     "/uas/login",
@@ -677,7 +840,113 @@ class LinkedInBrowserController:
             profile_directory=profile_directory,
         )
 
-    # ── Dry-Run-Gated Outbound Actions (Posts, Comments, Reactions, DMs) ─────
+    # ── Dry-Run-Gated Outbound Actions (Posts, Scheduled, Videos, Articles, DMs, Comments) ──
+
+    def _open_post_composer(self, page: Any) -> bool:
+        start_selectors = (
+            'button.share-box-feed-entry__trigger',
+            'button[aria-label*="Start a post"]',
+            'button:has-text("Start a post")',
+        )
+        for sel in start_selectors:
+            loc = page.locator(sel).first
+            if loc.count() > 0:
+                loc.click()
+                page.wait_for_timeout(900)
+                return True
+        return False
+
+    def _fill_post_editor(self, page: Any, body: str) -> bool:
+        editor_selectors = (
+            'div.ql-editor[contenteditable="true"]',
+            'div[role="textbox"][contenteditable="true"]',
+        )
+        for sel in editor_selectors:
+            loc = page.locator(sel).first
+            if loc.count() > 0:
+                loc.click()
+                loc.fill(body)
+                return True
+        return False
+
+    def _drive_native_schedule_picker(self, page: Any, sched: dict[str, Any]) -> dict[str, Any]:
+        """Drive LinkedIn's built-in Schedule for Later dialog (clock icon -> date/time -> Next -> Schedule)."""
+        clock_selectors = (
+            'button[aria-label*="Schedule"]',
+            'button.share-actions__scheduled-post-btn',
+            'button[data-test-schedule-post-button]',
+        )
+        opened = False
+        for sel in clock_selectors:
+            loc = page.locator(sel).first
+            if loc.count() > 0:
+                loc.click()
+                page.wait_for_timeout(700)
+                opened = True
+                break
+        if not opened:
+            return {
+                "scheduled": False,
+                "reason": "schedule_button_not_found",
+                "message": "Could not locate LinkedIn's Schedule clock button in the post composer.",
+            }
+
+        filled_info = page.evaluate(
+            """
+            (arg) => {
+              const setVal = (el, val) => {
+                if (!el) return false;
+                el.focus();
+                const proto = el.tagName === 'SELECT' ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+                const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+                if (desc && desc.set) desc.set.call(el, val);
+                else el.value = val;
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+                el.dispatchEvent(new Event('blur', { bubbles: true }));
+                return true;
+              };
+              const dateEl =
+                document.querySelector('input[id*="scheduled-date"], input[name*="date"], input[aria-label*="Date"], input[type="date"]');
+              const timeEl =
+                document.querySelector('input[id*="scheduled-time"], input[name*="time"], input[aria-label*="Time"], input[type="time"], select[aria-label*="Time"]');
+              let dateOk = false;
+              let timeOk = false;
+              if (dateEl) {
+                dateOk = setVal(dateEl, dateEl.type === 'date' ? arg.date_iso : arg.date_us);
+              }
+              if (timeEl) {
+                timeOk = setVal(timeEl, timeEl.type === 'time' ? arg.time_24h : arg.time_12h);
+              }
+              return { dateOk, timeOk };
+            }
+            """,
+            sched,
+        ) or {}
+        page.wait_for_timeout(500)
+
+        # Click Next inside Schedule modal to return to main composer with Schedule button armed
+        for sel in ('button[aria-label="Next"]', 'button.share-box-footer__primary-btn', 'button.artdeco-button--primary'):
+            loc = page.locator(sel).last
+            if loc.count() > 0 and loc.is_enabled():
+                loc.click()
+                page.wait_for_timeout(700)
+                break
+
+        # Final Schedule submit button
+        for sel in ('button.share-actions__primary-action', 'button[aria-label="Schedule"]'):
+            loc = page.locator(sel).first
+            if loc.count() > 0 and loc.is_enabled():
+                loc.click()
+                page.wait_for_timeout(800)
+                return {"scheduled": True, "picker": filled_info}
+
+        return {
+            "scheduled": False,
+            "reason": "schedule_submit_not_enabled",
+            "picker": filled_info,
+            "message": "Filled LinkedIn's schedule date/time picker, awaiting final Schedule click in Chrome.",
+        }
 
     def publish_browser_post(
         self,
@@ -686,12 +955,14 @@ class LinkedInBrowserController:
         visibility: str = "ANYONE",
         media_paths: list[str] | None = None,
         company_page_url: str = "",
+        schedule_at: str = "",
+        schedule_mode: str = "native",
         dry_run: bool = True,
         confirm: bool = False,
         browser_id: str | None = None,
         profile_directory: str | None = None,
     ) -> dict[str, Any]:
-        """Dry-run-gated live LinkedIn post publisher via TWiN's Bridge."""
+        """Dry-run-gated live LinkedIn post publisher via TWiN's Bridge (supports immediate or delayed/scheduled posts)."""
         surface = "company_pages" if company_page_url else "posts"
         pol = self._policy()
         pol.assert_mutation_allowed(
@@ -700,16 +971,26 @@ class LinkedInBrowserController:
             dry_run=dry_run,
             confirm=confirm,
         )
+        eff_sched_mode = (schedule_mode or "native").strip().lower()
+        if eff_sched_mode not in ("native", "local_queue"):
+            raise ValueError("schedule_mode must be 'native' or 'local_queue'.")
+        sched_info = parse_schedule_datetime(schedule_at) if str(schedule_at or "").strip() else None
+
         clean_media = [str(Path(p).expanduser().resolve()) for p in (media_paths or []) if str(p).strip()]
+        validated_media = [
+            validate_media_file(p, allowed_exts=_IMAGE_EXTS + _VIDEO_EXTS + (".pdf",), max_mb=5120.0, label="media")
+            for p in clean_media
+        ]
         if dry_run:
             draft = self.vault.save_draft(
                 surface=surface,
-                kind="post",
+                kind="scheduled_post" if sched_info else "post",
                 target_id=company_page_url or "personal_feed",
                 target_label=company_page_url or "Personal LinkedIn Feed",
                 body=body,
                 media_paths=clean_media,
                 visibility=visibility,
+                scheduled_for=(sched_info or {}).get("iso_utc", ""),
                 status="previewed",
             )
             self.vault.record_audit(
@@ -717,7 +998,7 @@ class LinkedInBrowserController:
                 surface=surface,
                 dry_run=True,
                 status="preview",
-                summary=f"Staged LinkedIn post preview ({len(body)} chars, {len(clean_media)} media)",
+                summary=f"Staged LinkedIn {'scheduled ' if sched_info else ''}post preview ({len(body)} chars, {len(clean_media)} media)",
             )
             return {
                 "status": "dry_run_preview",
@@ -727,10 +1008,38 @@ class LinkedInBrowserController:
                     "target": company_page_url or "Personal LinkedIn Feed",
                     "visibility": visibility,
                     "body": body,
-                    "media_paths": clean_media,
+                    "media": validated_media,
                     "char_count": len(body),
+                    "schedule": sched_info,
+                    "schedule_mode": eff_sched_mode if sched_info else None,
                 },
-                "instruction": "Review the exact LinkedIn post text, visibility, and attachments, then re-call with dry_run=False, confirm=True.",
+                "instruction": "Review the exact LinkedIn post text, visibility, media, and schedule time, then re-call with dry_run=False, confirm=True.",
+            }
+
+        if sched_info and eff_sched_mode == "local_queue":
+            entry = self.vault.add_scheduled_post(
+                kind="post",
+                schedule_mode="local_queue",
+                scheduled_for=sched_info["iso_utc"],
+                body=body,
+                media_paths=clean_media,
+                visibility=visibility,
+                company_page_url=company_page_url,
+                status="scheduled",
+            )
+            self.vault.record_audit(
+                action="schedule_linkedin_post_local",
+                surface=surface,
+                dry_run=False,
+                status="scheduled",
+                summary=f"Queued local delayed LinkedIn post for {sched_info['iso_local']}",
+            )
+            return {
+                "status": "scheduled_local_queue",
+                "schedule_id": entry["schedule_id"],
+                "scheduled_for": sched_info,
+                "entry": entry,
+                "instruction": "Call manage_scheduled_posts(action='run_due') or `roshi-linkedin-cli schedule run-due` when due.",
             }
 
         target_url = company_page_url or "https://www.linkedin.com/feed/"
@@ -739,41 +1048,15 @@ class LinkedInBrowserController:
             surface_label="Post Composer",
             browser_id=browser_id,
             profile_directory=profile_directory,
-            status_text="Publishing LinkedIn post…",
+            status_text="Scheduling LinkedIn post…" if sched_info else "Publishing LinkedIn post…",
             activate=True,
             navigate_if_different=True,
         )
         if _is_login_or_checkpoint(page.url):
             return {"status": "needs_user_login", "current_url": page.url}
 
-        start_selectors = (
-            'button.share-box-feed-entry__trigger',
-            'button[aria-label*="Start a post"]',
-            'button:has-text("Start a post")',
-        )
-        opened_modal = False
-        for sel in start_selectors:
-            loc = page.locator(sel).first
-            if loc.count() > 0:
-                loc.click()
-                page.wait_for_timeout(900)
-                opened_modal = True
-                break
-
-        editor_selectors = (
-            'div.ql-editor[contenteditable="true"]',
-            'div[role="textbox"][contenteditable="true"]',
-        )
-        filled = False
-        for sel in editor_selectors:
-            loc = page.locator(sel).first
-            if loc.count() > 0:
-                loc.click()
-                loc.fill(body)
-                filled = True
-                break
-
-        if not filled:
+        opened_modal = self._open_post_composer(page)
+        if not self._fill_post_editor(page, body):
             return {
                 "status": "composer_not_found",
                 "opened_modal": opened_modal,
@@ -784,7 +1067,40 @@ class LinkedInBrowserController:
             file_loc = page.locator('input[type="file"]').first
             if file_loc.count() > 0:
                 file_loc.set_input_files(clean_media)
-                page.wait_for_timeout(1500)
+                page.wait_for_timeout(2000)
+
+        if sched_info:
+            sched_res = self._drive_native_schedule_picker(page, sched_info)
+            if not sched_res.get("scheduled"):
+                return {
+                    "status": "filled_awaiting_schedule",
+                    "schedule": sched_info,
+                    "details": sched_res,
+                }
+            entry = self.vault.add_scheduled_post(
+                kind="post",
+                schedule_mode="native",
+                scheduled_for=sched_info["iso_utc"],
+                body=body,
+                media_paths=clean_media,
+                visibility=visibility,
+                company_page_url=company_page_url,
+                status="scheduled_on_linkedin",
+            )
+            self.vault.record_audit(
+                action="schedule_linkedin_post_native",
+                surface=surface,
+                dry_run=False,
+                status="scheduled",
+                summary=f"Scheduled LinkedIn post natively for {sched_info['iso_local']}",
+            )
+            return {
+                "status": "scheduled",
+                "schedule_mode": "native",
+                "connection_mode": "twin_bridge",
+                "schedule_id": entry["schedule_id"],
+                "scheduled_for": sched_info,
+            }
 
         submit_selectors = (
             'button.share-actions__primary-action',
@@ -824,6 +1140,538 @@ class LinkedInBrowserController:
             "visibility": visibility,
             "media_count": len(clean_media),
         }
+
+    def upload_video_post(
+        self,
+        *,
+        video_path: str,
+        body: str = "",
+        video_title: str = "",
+        thumbnail_path: str = "",
+        captions_srt_path: str = "",
+        visibility: str = "ANYONE",
+        company_page_url: str = "",
+        schedule_at: str = "",
+        schedule_mode: str = "native",
+        upload_timeout_sec: int = 180,
+        dry_run: bool = True,
+        confirm: bool = False,
+        browser_id: str | None = None,
+        profile_directory: str | None = None,
+    ) -> dict[str, Any]:
+        """Dry-run-gated native LinkedIn video uploader via TWiN's Bridge (supports large files, .srt captions, thumbnail & scheduling)."""
+        surface = "company_pages" if company_page_url else "posts"
+        pol = self._policy()
+        pol.assert_mutation_allowed(
+            "upload_linkedin_video_post",
+            surface=surface,
+            dry_run=dry_run,
+            confirm=confirm,
+        )
+        vid_meta = validate_media_file(video_path, allowed_exts=_VIDEO_EXTS, max_mb=5120.0, label="video")
+        thumb_meta = (
+            validate_media_file(thumbnail_path, allowed_exts=_IMAGE_EXTS, max_mb=20.0, label="thumbnail")
+            if str(thumbnail_path or "").strip()
+            else None
+        )
+        srt_meta = (
+            validate_media_file(captions_srt_path, allowed_exts=_CAPTION_EXTS, max_mb=10.0, label="captions (.srt)")
+            if str(captions_srt_path or "").strip()
+            else None
+        )
+        eff_sched_mode = (schedule_mode or "native").strip().lower()
+        if eff_sched_mode not in ("native", "local_queue"):
+            raise ValueError("schedule_mode must be 'native' or 'local_queue'.")
+        sched_info = parse_schedule_datetime(schedule_at) if str(schedule_at or "").strip() else None
+
+        if dry_run:
+            draft = self.vault.save_draft(
+                surface=surface,
+                kind="video_post",
+                title=video_title or vid_meta["name"],
+                target_id=company_page_url or "personal_feed",
+                target_label=company_page_url or "Personal LinkedIn Feed",
+                body=body,
+                media_paths=[vid_meta["path"]]
+                + ([thumb_meta["path"]] if thumb_meta else [])
+                + ([srt_meta["path"]] if srt_meta else []),
+                visibility=visibility,
+                scheduled_for=(sched_info or {}).get("iso_utc", ""),
+                status="previewed",
+            )
+            self.vault.record_audit(
+                action="upload_linkedin_video_post",
+                surface=surface,
+                dry_run=True,
+                status="preview",
+                summary=f"Staged LinkedIn video post preview ({vid_meta['name']}, {vid_meta['size_mb']} MB)",
+            )
+            return {
+                "status": "dry_run_preview",
+                "requires_confirmation": True,
+                "draft_id": draft["draft_id"],
+                "preview": {
+                    "target": company_page_url or "Personal LinkedIn Feed",
+                    "visibility": visibility,
+                    "video": vid_meta,
+                    "video_title": video_title,
+                    "thumbnail": thumb_meta,
+                    "captions_srt": srt_meta,
+                    "body": body,
+                    "schedule": sched_info,
+                    "schedule_mode": eff_sched_mode if sched_info else None,
+                },
+                "instruction": "Confirm exact video file, captions/thumbnail, commentary, and schedule time, then re-call with dry_run=False, confirm=True.",
+            }
+
+        if sched_info and eff_sched_mode == "local_queue":
+            entry = self.vault.add_scheduled_post(
+                kind="video_post",
+                schedule_mode="local_queue",
+                scheduled_for=sched_info["iso_utc"],
+                title=video_title,
+                body=body,
+                media_paths=[vid_meta["path"]],
+                extra={
+                    "video_path": vid_meta["path"],
+                    "video_title": video_title,
+                    "thumbnail_path": thumb_meta["path"] if thumb_meta else "",
+                    "captions_srt_path": srt_meta["path"] if srt_meta else "",
+                },
+                visibility=visibility,
+                company_page_url=company_page_url,
+                status="scheduled",
+            )
+            return {
+                "status": "scheduled_local_queue",
+                "schedule_id": entry["schedule_id"],
+                "scheduled_for": sched_info,
+                "entry": entry,
+            }
+
+        target_url = company_page_url or "https://www.linkedin.com/feed/"
+        _client, page, _session = self._open_bridge_page(
+            target_url,
+            surface_label="Video Uploader",
+            browser_id=browser_id,
+            profile_directory=profile_directory,
+            status_text=f"Uploading video ({vid_meta['size_mb']} MB)…",
+            activate=True,
+            navigate_if_different=True,
+        )
+        if _is_login_or_checkpoint(page.url):
+            return {"status": "needs_user_login", "current_url": page.url}
+
+        self._open_post_composer(page)
+
+        # Open LinkedIn's Video / Media attachment dialog
+        for sel in (
+            'button[aria-label*="Add a video"]',
+            'button[aria-label*="Add media"]',
+            'button[aria-label*="Video"]',
+        ):
+            loc = page.locator(sel).first
+            if loc.count() > 0:
+                loc.click()
+                page.wait_for_timeout(800)
+                break
+
+        file_input = page.locator('input[type="file"][accept*="video"], input[type="file"]').first
+        if file_input.count() == 0:
+            return {
+                "status": "video_input_not_found",
+                "message": "Could not locate LinkedIn's video file input. Open the Media/Video picker in Chrome and retry.",
+            }
+        # Uses TWiN's Bridge cdp.set_file_input_files (supports large video files >50 MB cleanly!)
+        file_input.set_input_files([vid_meta["path"]])
+
+        # Wait for LinkedIn's video upload & transcoding to enable Next/Done
+        deadline = time.monotonic() + max(15, int(upload_timeout_sec))
+        done_clicked = False
+        while time.monotonic() < deadline:
+            page.wait_for_timeout(1200)
+            # Attach optional thumbnail / captions / title inside LinkedIn's video edit modal if visible
+            if video_title:
+                title_loc = page.locator('input[placeholder*="title" i], input[aria-label*="Video title" i]').first
+                if title_loc.count() > 0:
+                    try:
+                        title_loc.fill(video_title)
+                        video_title = ""
+                    except Exception:
+                        pass
+            if srt_meta:
+                srt_loc = page.locator('input[type="file"][accept*=".srt" i], input[type="file"][accept*="subrip" i]').first
+                if srt_loc.count() > 0:
+                    try:
+                        srt_loc.set_input_files([srt_meta["path"]])
+                        srt_meta = None
+                    except Exception:
+                        pass
+            if thumb_meta:
+                th_loc = page.locator('input[type="file"][accept*="image" i]').last
+                if th_loc.count() > 0:
+                    try:
+                        th_loc.set_input_files([thumb_meta["path"]])
+                        thumb_meta = None
+                    except Exception:
+                        pass
+
+            for done_sel in (
+                'button[aria-label="Next"]',
+                'button[aria-label="Done"]',
+                'button.share-box-footer__primary-btn',
+            ):
+                dloc = page.locator(done_sel).last
+                if dloc.count() > 0 and dloc.is_enabled():
+                    dloc.click()
+                    page.wait_for_timeout(900)
+                    done_clicked = True
+                    break
+            if done_clicked:
+                break
+
+        if not done_clicked:
+            return {
+                "status": "upload_timeout",
+                "video": vid_meta,
+                "message": f"Video attached, but LinkedIn's upload/Next button did not become ready within {upload_timeout_sec}s. Check Chrome.",
+            }
+
+        if body:
+            self._fill_post_editor(page, body)
+
+        if sched_info:
+            sched_res = self._drive_native_schedule_picker(page, sched_info)
+            if not sched_res.get("scheduled"):
+                return {"status": "video_ready_awaiting_schedule", "schedule": sched_info, "details": sched_res}
+            entry = self.vault.add_scheduled_post(
+                kind="video_post",
+                schedule_mode="native",
+                scheduled_for=sched_info["iso_utc"],
+                title=vid_meta["name"],
+                body=body,
+                media_paths=[vid_meta["path"]],
+                visibility=visibility,
+                company_page_url=company_page_url,
+                status="scheduled_on_linkedin",
+            )
+            return {
+                "status": "scheduled",
+                "schedule_mode": "native",
+                "connection_mode": "twin_bridge",
+                "schedule_id": entry["schedule_id"],
+                "video": vid_meta,
+                "scheduled_for": sched_info,
+            }
+
+        submitted = False
+        for sel in ('button.share-actions__primary-action', 'button[aria-label="Post"]'):
+            loc = page.locator(sel).first
+            if loc.count() > 0 and loc.is_enabled():
+                loc.click()
+                submitted = True
+                break
+        if not submitted:
+            return {
+                "status": "video_ready_awaiting_submit",
+                "video": vid_meta,
+                "message": "Video uploaded and commentary filled, awaiting final Post click in Chrome.",
+            }
+
+        post = self.vault.upsert_post(
+            surface=surface,
+            post_type="video",
+            author_name="Me",
+            body=body or vid_meta["name"],
+            media_urls=[vid_meta["path"]],
+            source="twin_bridge_video",
+        )
+        self.vault.record_audit(
+            action="upload_linkedin_video_post",
+            surface=surface,
+            dry_run=False,
+            status="published",
+            summary=f"Published LinkedIn video post ({vid_meta['name']}, {vid_meta['size_mb']} MB)",
+        )
+        return {
+            "status": "published",
+            "connection_mode": "twin_bridge",
+            "post_id": post["post_id"],
+            "video": vid_meta,
+        }
+
+    def publish_article(
+        self,
+        *,
+        title: str,
+        body_markdown: str,
+        cover_image_path: str = "",
+        newsletter_name: str = "",
+        publish_commentary: str = "",
+        save_as_linkedin_draft: bool = True,
+        dry_run: bool = True,
+        confirm: bool = False,
+        browser_id: str | None = None,
+        profile_directory: str | None = None,
+    ) -> dict[str, Any]:
+        """Dry-run-gated long-form LinkedIn Article & Newsletter publisher via TWiN's Bridge (`/article/new/`)."""
+        if not str(title or "").strip():
+            raise ValueError("Article title is required.")
+        if not str(body_markdown or "").strip():
+            raise ValueError("Article body_markdown is required.")
+        pol = self._policy()
+        pol.assert_mutation_allowed(
+            "publish_linkedin_article",
+            surface="posts",
+            dry_run=dry_run,
+            confirm=confirm,
+        )
+        cover_meta = (
+            validate_media_file(cover_image_path, allowed_exts=_IMAGE_EXTS, max_mb=20.0, label="cover image")
+            if str(cover_image_path or "").strip()
+            else None
+        )
+        rendered_html = markdown_to_linkedin_article_html(body_markdown)
+        word_count = len(re.findall(r"\b\w+\b", body_markdown))
+        read_minutes = max(1, round(word_count / 220))
+
+        if dry_run:
+            draft = self.vault.save_draft(
+                surface="posts",
+                kind="article",
+                title=title.strip(),
+                target_id=newsletter_name or "linkedin_article",
+                target_label=newsletter_name or "LinkedIn Article",
+                body=body_markdown,
+                media_paths=[cover_meta["path"]] if cover_meta else [],
+                status="previewed",
+            )
+            self.vault.record_audit(
+                action="publish_linkedin_article",
+                surface="posts",
+                dry_run=True,
+                status="preview",
+                summary=f"Staged LinkedIn article preview: {title.strip()[:80]} ({word_count} words)",
+            )
+            return {
+                "status": "dry_run_preview",
+                "requires_confirmation": True,
+                "draft_id": draft["draft_id"],
+                "preview": {
+                    "title": title.strip(),
+                    "newsletter_name": newsletter_name,
+                    "save_as_linkedin_draft": bool(save_as_linkedin_draft),
+                    "cover_image": cover_meta,
+                    "word_count": word_count,
+                    "estimated_read_minutes": read_minutes,
+                    "rendered_html_preview": rendered_html[:1500],
+                    "publish_commentary": publish_commentary,
+                },
+                "instruction": (
+                    "Review the article title, cover image, and formatted content, then re-call with "
+                    "dry_run=False, confirm=True (leave save_as_linkedin_draft=True to save a LinkedIn draft first, "
+                    "or set save_as_linkedin_draft=False to publish immediately)."
+                ),
+            }
+
+        _client, page, _session = self._open_bridge_page(
+            "https://www.linkedin.com/article/new/",
+            surface_label="Article Editor",
+            browser_id=browser_id,
+            profile_directory=profile_directory,
+            status_text="Composing LinkedIn Article…",
+            activate=True,
+            navigate_if_different=True,
+        )
+        if _is_login_or_checkpoint(page.url):
+            return {"status": "needs_user_login", "current_url": page.url}
+        page.wait_for_timeout(1500)
+
+        # Optional Newsletter selector
+        if newsletter_name.strip():
+            page.evaluate(
+                """
+                (nlName) => {
+                  const target = String(nlName || '').toLowerCase();
+                  const btns = Array.from(document.querySelectorAll('button, [role="menuitem"], [role="option"]'));
+                  const match = btns.find(b => (b.innerText || '').toLowerCase().includes(target));
+                  if (match) match.click();
+                }
+                """,
+                newsletter_name,
+            )
+
+        # Optional Cover Image upload
+        if cover_meta:
+            cover_input = page.locator('input[type="file"][accept*="image" i], input[type="file"]').first
+            if cover_input.count() > 0:
+                cover_input.set_input_files([cover_meta["path"]])
+                page.wait_for_timeout(2000)
+
+        # Fill Headline + Rich HTML Body inside LinkedIn's ProseMirror/Article editor
+        injected = page.evaluate(
+            """
+            (arg) => {
+              const titleEl =
+                document.querySelector('textarea[placeholder*="Title" i], h1[contenteditable="true"], .article-editor-headline textarea, [data-test-article-headline]');
+              let titleOk = false;
+              if (titleEl) {
+                titleEl.focus();
+                if (titleEl.tagName === 'TEXTAREA' || titleEl.tagName === 'INPUT') {
+                  const proto = titleEl.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                  const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+                  if (desc && desc.set) desc.set.call(titleEl, arg.title);
+                  else titleEl.value = arg.title;
+                } else {
+                  titleEl.innerText = arg.title;
+                }
+                titleEl.dispatchEvent(new Event('input', { bubbles: true }));
+                titleEl.dispatchEvent(new Event('change', { bubbles: true }));
+                titleOk = true;
+              }
+              const bodyEl =
+                document.querySelector('.ProseMirror[contenteditable="true"], div.article-editor-content [contenteditable="true"], div[role="textbox"][contenteditable="true"]');
+              let bodyOk = false;
+              if (bodyEl) {
+                bodyEl.focus();
+                bodyEl.innerHTML = arg.html;
+                bodyEl.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste' }));
+                bodyOk = true;
+              }
+              return { titleOk, bodyOk, url: location.href };
+            }
+            """,
+            {"title": title.strip(), "html": rendered_html},
+        ) or {}
+
+        if not injected.get("titleOk") and not injected.get("bodyOk"):
+            return {
+                "status": "article_editor_not_found",
+                "current_url": page.url,
+                "message": "Opened LinkedIn Article Editor, but could not detect the headline/body inputs. Ensure the author dialog is dismissed in Chrome and retry.",
+            }
+
+        page.wait_for_timeout(1500)
+        if save_as_linkedin_draft:
+            post = self.vault.upsert_post(
+                surface="posts",
+                post_type="article_draft",
+                author_name="Me",
+                author_headline=title.strip(),
+                body=body_markdown,
+                permalink=page.url,
+                source="twin_bridge_article_draft",
+            )
+            self.vault.record_audit(
+                action="publish_linkedin_article",
+                surface="posts",
+                dry_run=False,
+                status="saved_as_linkedin_draft",
+                summary=f"Saved LinkedIn Article draft: {title.strip()[:80]}",
+            )
+            return {
+                "status": "saved_as_linkedin_draft",
+                "connection_mode": "twin_bridge",
+                "post_id": post["post_id"],
+                "article_url": page.url,
+                "title": title.strip(),
+                "word_count": word_count,
+                "injected": injected,
+            }
+
+        # Live publish: click Next -> optional commentary -> Publish
+        for sel in ('button[aria-label="Next"]', 'button:has-text("Next")', 'button.article-editor-nav__publish-btn'):
+            loc = page.locator(sel).first
+            if loc.count() > 0 and loc.is_enabled():
+                loc.click()
+                page.wait_for_timeout(1000)
+                break
+
+        if publish_commentary.strip():
+            self._fill_post_editor(page, publish_commentary.strip())
+            page.wait_for_timeout(400)
+
+        published = False
+        for sel in ('button[aria-label="Publish"]', 'button:has-text("Publish")', 'button.share-actions__primary-action'):
+            loc = page.locator(sel).last
+            if loc.count() > 0 and loc.is_enabled():
+                loc.click()
+                page.wait_for_timeout(1200)
+                published = True
+                break
+
+        if not published:
+            return {
+                "status": "article_ready_awaiting_publish",
+                "article_url": page.url,
+                "title": title.strip(),
+                "message": "Article content injected cleanly, awaiting final Publish click in Chrome.",
+            }
+
+        post = self.vault.upsert_post(
+            surface="posts",
+            post_type="article",
+            author_name="Me",
+            author_headline=title.strip(),
+            body=body_markdown,
+            permalink=page.url,
+            source="twin_bridge_article",
+        )
+        self.vault.record_audit(
+            action="publish_linkedin_article",
+            surface="posts",
+            dry_run=False,
+            status="published",
+            summary=f"Published LinkedIn Article: {title.strip()[:80]}",
+        )
+        return {
+            "status": "published",
+            "connection_mode": "twin_bridge",
+            "post_id": post["post_id"],
+            "article_url": page.url,
+            "title": title.strip(),
+            "word_count": word_count,
+        }
+
+    def run_due_scheduled_posts(self, *, dry_run: bool = False) -> dict[str, Any]:
+        """Publish any due entries from the local delayed-post queue via TWiN's Bridge."""
+        due = self.vault.get_due_scheduled_posts()
+        if dry_run or not due:
+            return {"due_count": len(due), "due": due, "executed": []}
+
+        executed: list[dict[str, Any]] = []
+        for item in due:
+            sid = item["schedule_id"]
+            try:
+                if item.get("kind") == "video_post":
+                    extra = item.get("extra") or {}
+                    res = self.upload_video_post(
+                        video_path=str(extra.get("video_path") or (item.get("media_paths") or [""])[0]),
+                        body=item.get("body", ""),
+                        video_title=str(extra.get("video_title") or item.get("title") or ""),
+                        thumbnail_path=str(extra.get("thumbnail_path") or ""),
+                        captions_srt_path=str(extra.get("captions_srt_path") or ""),
+                        visibility=item.get("visibility") or "ANYONE",
+                        company_page_url=item.get("company_page_url") or "",
+                        dry_run=False,
+                        confirm=True,
+                    )
+                else:
+                    res = self.publish_browser_post(
+                        body=item.get("body", ""),
+                        visibility=item.get("visibility") or "ANYONE",
+                        media_paths=item.get("media_paths") or [],
+                        company_page_url=item.get("company_page_url") or "",
+                        dry_run=False,
+                        confirm=True,
+                    )
+                new_status = "published" if res.get("status") == "published" else "needs_attention"
+                self.vault.update_scheduled_post_status(sid, new_status, result=res)
+                executed.append({"schedule_id": sid, "status": new_status, "result": res})
+            except Exception as exc:
+                self.vault.update_scheduled_post_status(sid, "failed", result={"error": str(exc)})
+                executed.append({"schedule_id": sid, "status": "failed", "error": str(exc)})
+        return {"due_count": len(due), "executed": executed}
 
     def send_browser_message(
         self,

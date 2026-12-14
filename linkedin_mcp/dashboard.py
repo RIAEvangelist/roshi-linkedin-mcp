@@ -328,18 +328,28 @@ body.theater .splitter {{ display: none !important; }}
       <div class="form-row">
         <label>Action Type</label>
         <select id="compKind">
-          <option value="post">LinkedIn Post (Feed / Company Page)</option>
+          <option value="post">LinkedIn Post (Immediate / Scheduled)</option>
+          <option value="video_post">Native Video Post (.mp4/.mov + Captions)</option>
+          <option value="article">Long-Form LinkedIn Article (Markdown)</option>
           <option value="message">LinkedIn Direct Message</option>
           <option value="comment">Comment on Post URL</option>
         </select>
       </div>
       <div class="form-row">
-        <label>Target (optional Page URL, Thread URL, or Recipient)</label>
-        <input id="compTarget" placeholder="Personal Feed, thread URL, or post URL" />
+        <label>Title / Target (Article Headline, Page URL, or Recipient)</label>
+        <input id="compTarget" placeholder="Article title, Personal Feed, thread URL, or recipient" />
       </div>
       <div class="form-row">
-        <label>Text Content</label>
-        <textarea id="compBody" placeholder="Draft your LinkedIn post, message, or comment..."></textarea>
+        <label>Media / Video / Cover Image Path (optional)</label>
+        <input id="compMedia" placeholder="e.g. C:/Videos/demo.mp4 or cover.png" />
+      </div>
+      <div class="form-row">
+        <label>Schedule At (optional ISO / local time for delayed post)</label>
+        <input id="compSchedule" type="datetime-local" />
+      </div>
+      <div class="form-row">
+        <label>Text / Markdown Body</label>
+        <textarea id="compBody" placeholder="Draft your LinkedIn post, video commentary, Markdown article, or message..."></textarea>
       </div>
       <button class="primary" style="width:100%" onclick="stageDraftPreview()">Stage Dry-Run Preview</button>
       <div style="font-size:11px;color:var(--muted);margin-top:6px">
@@ -627,12 +637,14 @@ async function loadTab() {{
           : '<div style="color:var(--muted)">No analytics snapshots captured yet.</div>') +
         '</div>';
     }} else if (tab === 'drafts') {{
-      const data = await api('/api/v1/drafts');
-      el.innerHTML = `<div class="card"><h3>Staged Dry-Run Drafts (${{(data.drafts || []).length}})</h3>` +
-        ((data.drafts || []).length
-          ? data.drafts.map(d => `<div class="item-row"><div class="meta"><strong>${{esc(d.kind)}}</strong><span>${{esc(d.target_label)}}</span><span>${{esc(d.status)}}</span></div><div style="white-space:pre-wrap">${{esc(d.body)}}</div></div>`).join('')
-          : '<div style="color:var(--muted)">No staged drafts yet. Use the Dry-Run Safe Composer on the right rail.</div>') +
-        '</div>';
+      const [data, sched] = await Promise.all([api('/api/v1/drafts'), api('/api/v1/scheduled')]);
+      el.innerHTML = `
+        <div class="card"><h3>Scheduled / Delayed Posts (${{(sched.scheduled_posts || []).length}})</h3>
+          ${{(sched.scheduled_posts || []).map(s => `<div class="item-row"><div class="meta"><strong>${{esc(s.kind)}}</strong><span>${{esc(s.schedule_mode)}}</span><span>${{esc(s.scheduled_for)}}</span><span>${{esc(s.status)}}</span></div><div>${{esc(s.title ? s.title + ' — ' : '')}}${{esc(s.body)}}</div></div>`).join('') || '<div style="color:var(--muted)">No scheduled posts yet.</div>'}}
+        </div>
+        <div class="card"><h3>Staged Dry-Run Drafts (${{(data.drafts || []).length}})</h3>
+          ${{(data.drafts || []).map(d => `<div class="item-row"><div class="meta"><strong>${{esc(d.kind)}}</strong><span>${{esc(d.title || d.target_label)}}</span><span>${{esc(d.scheduled_for || d.status)}}</span></div><div style="white-space:pre-wrap">${{esc(d.body)}}</div></div>`).join('') || '<div style="color:var(--muted)">No staged drafts yet. Use the Dry-Run Safe Composer on the right rail.</div>'}}
+        </div>`;
     }} else if (tab === 'connect') {{
       const browsers = state.status?.browser?.installed_browsers || [{{id:'chrome', name:'Google Chrome'}}];
       state.selectedBrowser = state.status?.browser?.preferred_browser || 'chrome';
@@ -724,14 +736,25 @@ function syncActiveSurface() {{ syncSurface(state.activeSurface); }}
 async function stageDraftPreview() {{
   const kind = document.getElementById('compKind').value;
   const target = document.getElementById('compTarget').value;
+  const media = document.getElementById('compMedia').value.trim();
+  const sched = document.getElementById('compSchedule').value.trim();
   const body = document.getElementById('compBody').value.trim();
-  if (!body) return toast('Enter post or message text first.');
+  if (!body && !media) return toast('Enter content or a media path first.');
   try {{
     await api('/api/v1/drafts', {{
       method: 'POST', headers: {{'Content-Type':'application/json'}},
-      body: JSON.stringify({{ kind, target_label: target || 'LinkedIn', body }})
+      body: JSON.stringify({{
+        kind,
+        title: kind === 'article' ? target : '',
+        target_label: target || 'LinkedIn',
+        media_paths: media ? [media] : [],
+        scheduled_for: sched,
+        body
+      }})
     }});
     document.getElementById('compBody').value = '';
+    document.getElementById('compMedia').value = '';
+    document.getElementById('compSchedule').value = '';
     toast('Dry-run draft staged cleanly.');
     await refreshStatus();
     if (state.activeTab === 'drafts') loadTab();
@@ -956,6 +979,9 @@ def create_dashboard_handler(
             if path == "/api/v1/drafts":
                 self._send_json(200, {"drafts": v.list_drafts()})
                 return
+            if path == "/api/v1/scheduled":
+                self._send_json(200, {"scheduled_posts": v.list_scheduled_posts()})
+                return
             if path == "/api/v1/search":
                 q = (qs.get("q") or [""])[0]
                 surf = (qs.get("surface") or [""])[0] or None
@@ -1047,8 +1073,11 @@ def create_dashboard_handler(
                     draft = v.save_draft(
                         surface=str(body.get("surface") or "posts"),
                         kind=str(body.get("kind") or "post"),
+                        title=str(body.get("title") or ""),
                         body=str(body.get("body") or ""),
                         target_label=str(body.get("target_label") or ""),
+                        media_paths=body.get("media_paths") or [],
+                        scheduled_for=str(body.get("scheduled_for") or ""),
                     )
                     self._send_json(200, {"status": "saved", "draft": draft})
                     return
@@ -1069,10 +1098,54 @@ def create_dashboard_handler(
                             visibility=str(body.get("visibility") or "ANYONE"),
                             media_paths=body.get("media_paths"),
                             company_page_url=str(body.get("company_page_url") or ""),
+                            schedule_at=str(body.get("schedule_at") or ""),
+                            schedule_mode=str(body.get("schedule_mode") or "native"),
                             dry_run=bool(body.get("dry_run", True)),
                             confirm=bool(body.get("confirm", False)),
                         )
                     self._send_json(200, res)
+                    return
+
+                if path == "/api/v1/video/upload":
+                    res = browser.upload_video_post(
+                        video_path=str(body.get("video_path") or ""),
+                        body=str(body.get("body") or ""),
+                        video_title=str(body.get("video_title") or ""),
+                        thumbnail_path=str(body.get("thumbnail_path") or ""),
+                        captions_srt_path=str(body.get("captions_srt_path") or ""),
+                        visibility=str(body.get("visibility") or "ANYONE"),
+                        company_page_url=str(body.get("company_page_url") or ""),
+                        schedule_at=str(body.get("schedule_at") or ""),
+                        schedule_mode=str(body.get("schedule_mode") or "native"),
+                        dry_run=bool(body.get("dry_run", True)),
+                        confirm=bool(body.get("confirm", False)),
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/v1/articles/publish":
+                    res = browser.publish_article(
+                        title=str(body.get("title") or ""),
+                        body_markdown=str(body.get("body_markdown") or ""),
+                        cover_image_path=str(body.get("cover_image_path") or ""),
+                        newsletter_name=str(body.get("newsletter_name") or ""),
+                        publish_commentary=str(body.get("publish_commentary") or ""),
+                        save_as_linkedin_draft=bool(body.get("save_as_linkedin_draft", True)),
+                        dry_run=bool(body.get("dry_run", True)),
+                        confirm=bool(body.get("confirm", False)),
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/v1/scheduled":
+                    act = str(body.get("action") or "list").lower()
+                    if act == "run_due":
+                        self._send_json(200, browser.run_due_scheduled_posts(dry_run=bool(body.get("dry_run", True))))
+                    elif act == "cancel":
+                        sid = str(body.get("schedule_id") or "")
+                        self._send_json(200, {"cancelled": v.cancel_scheduled_post(sid), "schedule_id": sid})
+                    else:
+                        self._send_json(200, {"scheduled_posts": v.list_scheduled_posts()})
                     return
 
                 if path == "/api/v1/messages/send":

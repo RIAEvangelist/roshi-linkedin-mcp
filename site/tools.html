@@ -47,7 +47,8 @@
         <li><code>connect_linkedin_browser</code> — Attach cleanly to signed-in Chrome/Edge LinkedIn session via TWiN's Bridge MV3.</li>
         <li><code>sync_linkedin_surface</code> / <code>inspect_linkedin_profile</code> — Read-only live extraction into SQLite FTS5.</li>
         <li><code>search_linkedin_vault</code> / <code>list_conversations</code> / <code>get_conversation_messages</code> / <code>list_posts</code> / <code>list_connections</code> / <code>list_jobs</code> / <code>list_notifications</code> / <code>get_analytics_summary</code> — Policy-enforced local queries.</li>
-        <li><code>publish_linkedin_post</code> / <code>comment_on_linkedin_post</code> / <code>send_linkedin_message</code> — Always default to <code>dry_run=True</code> preview before explicit <code>dry_run=False, confirm=True</code>.</li>
+        <li><code>publish_linkedin_post</code> / <code>upload_linkedin_video_post</code> / <code>publish_linkedin_article</code> / <code>comment_on_linkedin_post</code> / <code>send_linkedin_message</code> — Immediate or delayed/scheduled posts (<code>schedule_at</code> + native or local queue), large-file video uploads with <code>.srt</code> captions &amp; thumbnails, long-form Markdown articles, comments, and DMs — always defaulting to <code>dry_run=True</code> preview before explicit <code>dry_run=False, confirm=True</code>.</li>
+        <li><code>manage_scheduled_posts</code> — List, check due, execute due local-queue posts, or cancel scheduled posts.</li>
         <li><code>import_linkedin_data_export</code> / <code>export_linkedin_archive</code> — Offline LinkedIn ZIP/CSV ingestion and SHA-256 verified export bundles.</li>
         <li><code>manage_drafts</code> / <code>manage_watch_rules</code> / <code>manage_privacy_policy</code> / <code>manage_hosting</code> / <code>open_dashboard</code>.</li>
       </ul>

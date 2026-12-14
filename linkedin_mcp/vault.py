@@ -275,6 +275,23 @@ class LinkedInVault:
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS scheduled_posts (
+                    schedule_id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL DEFAULT 'post',
+                    schedule_mode TEXT NOT NULL DEFAULT 'native',
+                    scheduled_for TEXT NOT NULL,
+                    title TEXT NOT NULL DEFAULT '',
+                    body TEXT NOT NULL DEFAULT '',
+                    media_paths_json TEXT NOT NULL DEFAULT '[]',
+                    extra_json TEXT NOT NULL DEFAULT '{}',
+                    visibility TEXT NOT NULL DEFAULT 'ANYONE',
+                    company_page_url TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'scheduled',
+                    result_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS watch_rules (
                     rule_id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
@@ -1490,6 +1507,121 @@ class LinkedInVault:
                 break
         return results
 
+    # ── Scheduled Posts Queue ────────────────────────────────────────────────
+
+    def add_scheduled_post(
+        self,
+        *,
+        kind: str = "post",
+        schedule_mode: str = "native",
+        scheduled_for: str,
+        body: str = "",
+        title: str = "",
+        media_paths: list[str] | None = None,
+        extra: dict[str, Any] | None = None,
+        visibility: str = "ANYONE",
+        company_page_url: str = "",
+        status: str = "scheduled",
+        schedule_id: str | None = None,
+    ) -> dict[str, Any]:
+        now = _now_iso()
+        sid = schedule_id or f"sch_{uuid.uuid4().hex[:12]}"
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO scheduled_posts(
+                    schedule_id, kind, schedule_mode, scheduled_for, title, body,
+                    media_paths_json, extra_json, visibility, company_page_url,
+                    status, result_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, ?)
+                """,
+                (
+                    sid,
+                    kind,
+                    schedule_mode,
+                    scheduled_for,
+                    title,
+                    body,
+                    json.dumps(media_paths or [], default=str),
+                    json.dumps(extra or {}, default=str),
+                    visibility,
+                    company_page_url,
+                    status,
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM scheduled_posts WHERE schedule_id = ?", (sid,)).fetchone()
+        return self._row_to_scheduled(row)
+
+    def _row_to_scheduled(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        for key, out_key, default in (
+            ("media_paths_json", "media_paths", []),
+            ("extra_json", "extra", {}),
+            ("result_json", "result", {}),
+        ):
+            try:
+                d[out_key] = json.loads(d.pop(key) or json.dumps(default))
+            except Exception:
+                d[out_key] = default
+        return d
+
+    def list_scheduled_posts(
+        self,
+        *,
+        status: str | None = None,
+        schedule_mode: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status.strip().lower())
+        if schedule_mode:
+            clauses.append("schedule_mode = ?")
+            params.append(schedule_mode.strip().lower())
+        sql = "SELECT * FROM scheduled_posts"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY scheduled_for ASC LIMIT ?"
+        params.append(max(1, min(500, int(limit))))
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [self._row_to_scheduled(r) for r in rows]
+
+    def get_due_scheduled_posts(self, *, now_iso: str | None = None) -> list[dict[str, Any]]:
+        cutoff = now_iso or _now_iso()
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM scheduled_posts
+                WHERE schedule_mode = 'local_queue' AND status = 'scheduled' AND scheduled_for <= ?
+                ORDER BY scheduled_for ASC
+                """,
+                (cutoff,),
+            ).fetchall()
+        return [self._row_to_scheduled(r) for r in rows]
+
+    def update_scheduled_post_status(
+        self,
+        schedule_id: str,
+        status: str,
+        *,
+        result: dict[str, Any] | None = None,
+    ) -> bool:
+        now = _now_iso()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE scheduled_posts SET status = ?, result_json = ?, updated_at = ? WHERE schedule_id = ?",
+                (status, json.dumps(result or {}, default=str), now, schedule_id),
+            )
+            return cur.rowcount > 0
+
+    def cancel_scheduled_post(self, schedule_id: str) -> bool:
+        return self.update_scheduled_post_status(schedule_id, "cancelled", result={"cancelled_at": _now_iso()})
+
     # ── Stats & SHA-256 Archive Export ───────────────────────────────────────
 
     def get_stats(self) -> dict[str, Any]:
@@ -1505,6 +1637,7 @@ class LinkedInVault:
             "notifications",
             "insights",
             "drafts",
+            "scheduled_posts",
             "watch_rules",
             "audit_log",
         )

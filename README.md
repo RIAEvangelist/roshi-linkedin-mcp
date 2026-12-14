@@ -46,7 +46,7 @@
 
 | Surface | Live Browser via TWiN's Bridge MV3 | Official LinkedIn REST API | Offline Export Importer | Dry-Run-Safe Outbound |
 |---|---|---|---|---|
-| **Home Feed & Posts** | Live feed & recent activity sync | `/rest/posts` publishing | `Shares.csv` / `Comments.csv` | Dry-run staged posts, media & comments |
+| **Home Feed & Posts** | Live feed & recent activity sync, native **Delayed / Scheduled Posts**, **Video Uploads** (`.mp4`/`.mov` + `.srt` captions + thumbnails), & **Long-Form Articles** (`/article/new/`) | `/rest/posts` publishing | `Shares.csv` / `Comments.csv` | Dry-run staged posts, schedules, videos, articles & comments |
 | **Messaging** | Live Messaging threads & message bubbles | — | `messages.csv` (chain-of-custody) | Dry-run-gated live browser DMs |
 | **Profile & Company Pages** | Member & Company Page inspector | `/v2/userinfo` identity verification | `Profile.csv` | Company Page dry-run posts |
 | **My Network** | Live connections & pending invitations | — | `Connections.csv` (preamble-safe) & `Invitations.csv` | Read-only / anti-spam safeguarded |
