@@ -1,6 +1,6 @@
 {
   "name": "roshi-linkedin-mcp",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "100% local LinkedIn MCP powered by TWiN's Bridge MV3 — Profile, Feed & Posts, Messaging, Connections, Jobs, Analytics & SHA-256 FTS5 Vault.",
   "author": { "name": "RIAEvangelist (Roshi)", "url": "https://github.com/RIAEvangelist" },
   "homepage": "https://riaevangelist.github.io/roshi-linkedin-mcp/",

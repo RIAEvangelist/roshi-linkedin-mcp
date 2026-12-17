@@ -390,7 +390,7 @@ class LinkedInBrowserController:
         browser_id: str | None = None,
         profile_directory: str | None = None,
         account_hint: str | None = None,
-        activate_tab: bool = True,
+        activate_tab: bool = False,
     ) -> dict[str, Any]:
         """Connect to LinkedIn via TWiN's Bridge and verify signed-in session state."""
         surf = surface.strip().lower() if surface else "feed"
@@ -1049,7 +1049,7 @@ class LinkedInBrowserController:
             browser_id=browser_id,
             profile_directory=profile_directory,
             status_text="Scheduling LinkedIn post…" if sched_info else "Publishing LinkedIn post…",
-            activate=True,
+            activate=False,
             navigate_if_different=True,
         )
         if _is_login_or_checkpoint(page.url):
@@ -1256,7 +1256,7 @@ class LinkedInBrowserController:
             browser_id=browser_id,
             profile_directory=profile_directory,
             status_text=f"Uploading video ({vid_meta['size_mb']} MB)…",
-            activate=True,
+            activate=False,
             navigate_if_different=True,
         )
         if _is_login_or_checkpoint(page.url):
@@ -1480,7 +1480,7 @@ class LinkedInBrowserController:
             browser_id=browser_id,
             profile_directory=profile_directory,
             status_text="Composing LinkedIn Article…",
-            activate=True,
+            activate=False,
             navigate_if_different=True,
         )
         if _is_login_or_checkpoint(page.url):
@@ -1728,7 +1728,7 @@ class LinkedInBrowserController:
             browser_id=browser_id,
             profile_directory=profile_directory,
             status_text="Sending LinkedIn message…",
-            activate=True,
+            activate=False,
             navigate_if_different=True,
         )
         if _is_login_or_checkpoint(page.url):
@@ -1820,7 +1820,7 @@ class LinkedInBrowserController:
             browser_id=browser_id,
             profile_directory=profile_directory,
             status_text="Posting comment…",
-            activate=True,
+            activate=False,
             navigate_if_different=True,
         )
         if _is_login_or_checkpoint(page.url):
