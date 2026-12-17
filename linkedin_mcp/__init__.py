@@ -7,7 +7,7 @@ Offline LinkedIn Data Export (ZIP/CSV) ingestion into a local SHA-256 SQLite FTS
 
 from __future__ import annotations
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 SERVICE_ID = "roshi-linkedin-mcp"
 SERVICE_NAME = "Roshi's LinkedIn MCP"
 CANONICAL_HOSTNAME = "roshi.linkedin.local"

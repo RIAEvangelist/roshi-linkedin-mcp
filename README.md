@@ -22,7 +22,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.1.1-d4a853?style=flat-square" alt="Version 0.1.1" />
+  <img src="https://img.shields.io/badge/version-0.1.2-d4a853?style=flat-square" alt="Version 0.1.2" />
   <img src="https://img.shields.io/badge/python-%3E%3D3.10-38bdf8?style=flat-square" alt="Python >=3.10" />
   <img src="https://img.shields.io/badge/MCP-2.x-d4a853?style=flat-square" alt="MCP 2.x" />
   <img src="https://img.shields.io/badge/AI%20Hosts-Hermes%20%7C%20Antigravity%20%7C%20Claude%20%7C%20Codex%20%7C%20OpenClaw%20%7C%20VS%20Code-0e192c?style=flat-square" alt="Multi-AI Hosts" />
@@ -34,8 +34,15 @@
   <strong>Available On:</strong>
   <a href="https://github.com/RIAEvangelist/roshi-linkedin-mcp">GitHub</a> ·
   <a href="https://pypi.org/project/roshi-linkedin-mcp/">PyPI</a> ·
-  <a href="https://registry.modelcontextprotocol.io/">Official MCP Registry</a> ·
+  <a href="https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.RIAEvangelist/roshi-linkedin-mcp">Official MCP Registry</a> ·
   <a href="https://glama.ai/mcp/servers/@RIAEvangelist/roshi-linkedin-mcp">Glama Directory</a>
+</p>
+
+
+<p align="center">
+  <a href="https://glama.ai/mcp/servers/@RIAEvangelist/roshi-linkedin-mcp">
+    <img width="380" height="200" src="https://glama.ai/mcp/servers/@RIAEvangelist/roshi-linkedin-mcp/badge" alt="Roshi's LinkedIn MCP on Glama" />
+  </a>
 </p>
 
 > **100% Local-First Notice:** `roshi-linkedin-mcp` is designed to be **installed and run locally on your own machine, device, or private server** — never a cloud SaaS. All encrypted API tokens, SQLite FTS5 vaults, watch rules, and SHA-256 archive bundles stay strictly on hardware you control (`%LOCALAPPDATA%\TWiN\Roshi-MCP\linkedin\` on Windows, `~/Library/Application Support/TWiN/Roshi-MCP/linkedin/` on macOS, `~/.local/share/TWiN/Roshi-MCP/linkedin/` on Linux). Optional Intranet (LAN) Studio access is strictly opt-in with Bearer authentication and offline QR pairing.

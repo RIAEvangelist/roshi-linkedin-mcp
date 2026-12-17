@@ -1,7 +1,7 @@
 {
   "name": "roshi-linkedin-mcp",
   "displayName": "Roshi's LinkedIn MCP",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "100% local LinkedIn MCP powered by TWiN's Bridge MV3 — Profile, Feed & Posts, Messaging, Connections, Company Pages, Jobs, Creator Analytics, DPAPI-encrypted Official REST API, Offline Data Export importer, SHA-256 FTS5 vault, and dry-run-safe Studio dashboard.",
   "author": {
     "name": "RIAEvangelist (Roshi)",
@@ -14,7 +14,12 @@
     "port": 8808,
     "hostname": "roshi.linkedin.local",
     "health_path": "/api/v1/health",
-    "args": ["-m", "linkedin_mcp.cli", "hosting", "start"]
+    "args": [
+      "-m",
+      "linkedin_mcp.cli",
+      "hosting",
+      "start"
+    ]
   },
   "suggestedPrompts": [
     "Connect my signed-in LinkedIn session via TWiN's Bridge and run linkedin_doctor",
