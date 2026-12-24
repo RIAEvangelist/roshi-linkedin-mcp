@@ -33,6 +33,21 @@ from .config import (
     tighten_file_permissions,
 )
 from .policy import LinkedInPolicy, load_policy
+from .watch_delta import (
+    compute_item_signature,
+    compute_surface_signature,
+    default_delta_snapshot_path,
+    default_rule_meta_path,
+    diff_delta_snapshots,
+    load_delta_snapshots,
+    load_rule_meta,
+    make_auto_star_meta,
+    maybe_register_emissary_cadence,
+    maybe_star_conversation,
+    save_delta_snapshots,
+    save_rule_meta,
+    should_unstar_for_rule,
+)
 
 
 def _now_iso() -> str:
@@ -1375,6 +1390,9 @@ class LinkedInVault:
             cur = conn.execute("DELETE FROM drafts WHERE draft_id = ?", (draft_id,))
             return cur.rowcount > 0
 
+    def _rule_meta_path(self) -> Path:
+        return default_rule_meta_path(self.config_dir)
+
     def add_watch_rule(
         self,
         *,
@@ -1383,34 +1401,280 @@ class LinkedInVault:
         keyword: str = "",
         sender_filter: str = "",
         company_filter: str = "",
+        account_id: str = "",
+        cadence: bool | dict[str, Any] = False,
+        auto_star: bool = False,
+        conversation_id: str | None = None,
     ) -> dict[str, Any]:
         rid = f"wr_{uuid.uuid4().hex[:10]}"
         now = _now_iso()
+        surf = surface.strip().lower() or "all"
+        cadence_reg = maybe_register_emissary_cadence(
+            cadence,
+            channel="linkedin",
+            label="LinkedIn",
+            account=account_id or None,
+            target=surf,
+            target_flag="--surface",
+            rule_name=name,
+        )
+        star_meta = make_auto_star_meta(conversation_id) if auto_star else None
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO watch_rules(rule_id, name, surface, keyword, sender_filter, company_filter, enabled, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, 1, ?)
                 """,
-                (rid, name, surface, keyword, sender_filter, company_filter, now),
+                (rid, name, surf, keyword, sender_filter, company_filter, now),
             )
             row = conn.execute("SELECT * FROM watch_rules WHERE rule_id = ?", (rid,)).fetchone()
-        return dict(row)
+        extra_meta: dict[str, Any] = {}
+        if cadence:
+            extra_meta["cadence"] = cadence_reg
+        if star_meta is not None:
+            extra_meta["autoStar"] = star_meta
+        if extra_meta:
+            mpath = self._rule_meta_path()
+            meta_map = load_rule_meta(mpath)
+            meta_map[rid] = extra_meta
+            save_rule_meta(mpath, meta_map)
+        out = dict(row)
+        out.update(extra_meta)
+        return out
 
     def list_watch_rules(self) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
             rows = conn.execute("SELECT * FROM watch_rules ORDER BY created_at DESC").fetchall()
-        return [dict(r) for r in rows]
+        meta_map = load_rule_meta(self._rule_meta_path())
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            rm = meta_map.get(r["rule_id"])
+            if rm:
+                if "cadence" in rm:
+                    item["cadence"] = rm["cadence"]
+                if "autoStar" in rm:
+                    item["autoStar"] = rm["autoStar"]
+            out.append(item)
+        return out
 
     def toggle_watch_rule(self, rule_id: str, enabled: bool) -> bool:
+        rules_before = self.list_watch_rules()
+        target = next((r for r in rules_before if r["rule_id"] == rule_id), None)
         with self._lock, self._connect() as conn:
             cur = conn.execute("UPDATE watch_rules SET enabled = ? WHERE rule_id = ?", (int(bool(enabled)), rule_id))
-            return cur.rowcount > 0
+            updated = cur.rowcount > 0
+        if not updated or target is None:
+            return updated
+        mpath = self._rule_meta_path()
+        meta_map = load_rule_meta(mpath)
+        rm = dict(meta_map.get(rule_id) or {})
+        ameta = dict(rm.get("autoStar") or {}) if isinstance(rm.get("autoStar"), dict) else {}
+        if not enabled:
+            unstar_cid = should_unstar_for_rule(rules_before, {**target, "enabled": False})
+            if unstar_cid:
+                maybe_star_conversation(unstar_cid, starred=False)
+                ameta["status"] = "unstarred"
+                ameta["autoStarred"] = False
+                rm["autoStar"] = ameta
+                meta_map[rule_id] = rm
+                save_rule_meta(mpath, meta_map)
+        elif (
+            not bool(target.get("enabled", True))
+            and ameta.get("enabled")
+            and ameta.get("conversationId")
+            and ameta.get("status") != "starred"
+        ):
+            s_res = maybe_star_conversation(str(ameta["conversationId"]), starred=True)
+            if s_res.get("status") == "starred":
+                ameta["status"] = "starred"
+                ameta["wasAlreadyStarred"] = bool(s_res.get("was_already_starred", False))
+                ameta["autoStarred"] = bool(s_res.get("changed", False))
+                rm["autoStar"] = ameta
+                meta_map[rule_id] = rm
+                save_rule_meta(mpath, meta_map)
+        return updated
 
     def delete_watch_rule(self, rule_id: str) -> bool:
+        rules_before = self.list_watch_rules()
+        removed = next((r for r in rules_before if r["rule_id"] == rule_id), None)
         with self._lock, self._connect() as conn:
             cur = conn.execute("DELETE FROM watch_rules WHERE rule_id = ?", (rule_id,))
-            return cur.rowcount > 0
+            deleted = cur.rowcount > 0
+        if deleted:
+            mpath = self._rule_meta_path()
+            if mpath.is_file():
+                meta_map = load_rule_meta(mpath)
+                if rule_id in meta_map:
+                    meta_map.pop(rule_id, None)
+                    save_rule_meta(mpath, meta_map)
+            if removed is not None:
+                remaining = [r for r in rules_before if r["rule_id"] != rule_id]
+                unstar_cid = should_unstar_for_rule(remaining, removed)
+                if unstar_cid:
+                    maybe_star_conversation(unstar_cid, starred=False)
+        return deleted
+
+    def delta_probe_vault(
+        self,
+        *,
+        account_id: str | None = None,
+        surface: str | None = None,
+        limit: int = 50,
+        save_snapshot: bool = True,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Cheap read-only SHA-256 delta probe across vaulted LinkedIn notifications, DMs, posts, and comments."""
+        import time
+
+        t0 = time.monotonic()
+        pol = self._policy()
+        surf = surface.strip().lower() if surface and surface.strip().lower() != "all" else None
+        acct = account_id.strip() if account_id and account_id.strip() else None
+        cap = max(1, min(int(limit), 200))
+        scope = "_".join(x for x in (acct or "all", surf or "all") if x)
+        snap_path = default_delta_snapshot_path(self.config_dir, scope)
+        previous = {} if force else load_delta_snapshots(snap_path)
+
+        current: dict[str, dict[str, Any]] = {}
+        surface_groups: dict[str, list[dict[str, Any]]] = {
+            "notifications": [],
+            "messaging": [],
+            "posts": [],
+            "comments": [],
+        }
+        errors: list[dict[str, Any]] = []
+
+        if surf in (None, "notifications"):
+            try:
+                for n in self.list_notifications(limit=cap):
+                    if acct and str(n.get("account_id") or "") != acct:
+                        continue
+                    key = f"notif:{n['notification_id']}"
+                    sig = compute_item_signature(
+                        n,
+                        ("notification_id", "category", "actor_name", "body", "is_read", "created_at"),
+                    )
+                    entry = {
+                        "id": key,
+                        "surface": "notifications",
+                        "hash": sig,
+                        "label": str(n.get("category") or "notification"),
+                        "sender": str(n.get("actor_name") or ""),
+                        "preview": pol.redact_text(str(n.get("body") or ""))[:220],
+                        "timestamp": str(n.get("created_at") or ""),
+                    }
+                    current[key] = entry
+                    surface_groups["notifications"].append(entry)
+            except PermissionError as exc:
+                errors.append({"surface": "notifications", "error": str(exc)})
+            except Exception as exc:
+                errors.append({"surface": "notifications", "error": str(exc)})
+
+        if surf in (None, "messaging", "messages"):
+            try:
+                for c in self.list_conversations(account_id=acct, limit=cap):
+                    key = f"conv:{c['conversation_id']}"
+                    sig = compute_item_signature(
+                        c,
+                        ("conversation_id", "title", "unread_count", "last_message_at", "last_snippet"),
+                    )
+                    entry = {
+                        "id": key,
+                        "surface": "messaging",
+                        "hash": sig,
+                        "label": pol.redact_text(str(c.get("title") or c.get("conversation_id") or "")),
+                        "sender": str(c.get("title") or ""),
+                        "preview": pol.redact_text(str(c.get("last_snippet") or ""))[:220],
+                        "timestamp": str(c.get("last_message_at") or c.get("updated_at") or ""),
+                    }
+                    current[key] = entry
+                    surface_groups["messaging"].append(entry)
+            except Exception as exc:
+                errors.append({"surface": "messaging", "error": str(exc)})
+
+        if surf in (None, "feed", "posts", "articles", "company"):
+            try:
+                p_surf = surf if surf in ("feed", "articles", "company") else None
+                for p in self.list_posts(surface=p_surf, account_id=acct, limit=cap):
+                    key = f"post:{p['post_id']}"
+                    sig = compute_item_signature(
+                        p,
+                        ("post_id", "surface", "author_name", "body", "created_at"),
+                    )
+                    entry = {
+                        "id": key,
+                        "surface": "posts",
+                        "hash": sig,
+                        "label": str(p.get("author_name") or p.get("post_id") or ""),
+                        "sender": str(p.get("author_name") or ""),
+                        "preview": pol.redact_text(str(p.get("body") or ""))[:220],
+                        "timestamp": str(p.get("created_at") or ""),
+                    }
+                    current[key] = entry
+                    surface_groups["posts"].append(entry)
+            except Exception as exc:
+                errors.append({"surface": "posts", "error": str(exc)})
+
+        if surf in (None, "comments"):
+            try:
+                for cm in self.list_comments(limit=cap):
+                    if acct and str(cm.get("account_id") or "") != acct:
+                        continue
+                    key = f"comment:{cm['comment_id']}"
+                    sig = compute_item_signature(
+                        cm,
+                        ("comment_id", "post_id", "author_name", "body", "created_at"),
+                    )
+                    entry = {
+                        "id": key,
+                        "surface": "comments",
+                        "hash": sig,
+                        "label": str(cm.get("author_name") or cm.get("comment_id") or ""),
+                        "sender": str(cm.get("author_name") or ""),
+                        "preview": pol.redact_text(str(cm.get("body") or ""))[:220],
+                        "timestamp": str(cm.get("created_at") or ""),
+                    }
+                    current[key] = entry
+                    surface_groups["comments"].append(entry)
+            except Exception as exc:
+                errors.append({"surface": "comments", "error": str(exc)})
+
+        diff = diff_delta_snapshots(previous, current)
+        surface_sigs = {
+            name: compute_surface_signature(items, id_key="id")
+            for name, items in surface_groups.items()
+        }
+        unseen_ids = list(diff["changed_items"][:50])
+        unseen_incoming = [
+            {
+                "id": k,
+                "surface": current[k]["surface"],
+                "label": current[k]["label"],
+                "sender": current[k]["sender"],
+                "preview": current[k]["preview"],
+                "timestamp": current[k]["timestamp"],
+            }
+            for k in unseen_ids
+            if k in current
+        ]
+        if save_snapshot:
+            save_delta_snapshots(snap_path, current)
+        return {
+            "status": "partial" if errors and current else ("error" if errors and not current else "ok"),
+            "checked_at": _now_iso(),
+            "elapsed_seconds": round(time.monotonic() - t0, 3),
+            "checked_items": diff["checked_items"],
+            "skipped_items": diff["skipped_items"],
+            "changed_items": diff["changed_items"],
+            "removed_items": diff["removed_items"],
+            "surface_signatures": surface_sigs,
+            "unseen_incoming": unseen_incoming,
+            "unseen_ids": unseen_ids,
+            "any_changed": diff["any_changed"],
+            "new_activity": diff["new_activity"],
+            "errors": errors,
+        }
 
     def record_audit(
         self,
