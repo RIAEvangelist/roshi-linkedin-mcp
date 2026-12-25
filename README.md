@@ -113,3 +113,25 @@ roshi-linkedin-cli policy lock
 ## License
 
 MIT © [RIAEvangelist (Roshi)](https://github.com/RIAEvangelist)
+
+---
+
+## Accessibility & Internationalization (WAI-ARIA 1.2 + 10 Locales)
+
+The documentation site and local status/intranet UI ([`site/i18n.js`](site/i18n.js), [`linkedin_mcp/dashboard.py`](linkedin_mcp/dashboard.py), [`linkedin_mcp/hosting.py`](linkedin_mcp/hosting.py), [`linkedin_mcp/lan_share.py`](linkedin_mcp/lan_share.py)) provide accessible, localized interfaces:
+
+- **WAI-ARIA 1.2 & Keyboard Ergonomics:** Semantic landmarks, skip-to-content navigation, accessible labels/status announcements, responsive mobile layouts, and keyboard focus management.
+- **10 Languages with RTL Support (`Intl.Locale`):** Browser auto-detection and switcher support for `en`, `es`, `fr`, `de`, `ja`, `ko`, `zh`, `ar` (RTL `dir="rtl"`), `pt`, `hi`.
+
+---
+
+## The Wizard Nexus & Roshi Ecosystem
+
+**Roshi's LinkedIn MCP** (`v0.1.2`) is built by **RIAEvangelist (Roshi)** as part of **The Wizard Nexus (TWiN)** local-first LinkedIn archive, messaging, and human-gated publishing workflow ecosystem:
+
+- **The Wizard Nexus:** [https://thewizardnexus.com/](https://thewizardnexus.com/) | **Technology & Architecture:** [https://thewizardnexus.com/technology.html](https://thewizardnexus.com/technology.html)
+- **Roshi MCP Environment & Storefront:** [https://roshi.thewizardnexus.com/](https://roshi.thewizardnexus.com/)
+- **Companion TWiN Platforms:** **Redress** ([https://redress.thewizardnexus.com/](https://redress.thewizardnexus.com/)) | **Sentinel** ([https://sentinel.thewizardnexus.com/](https://sentinel.thewizardnexus.com/)) | **PreCrisis** ([https://precrisis.ai/](https://precrisis.ai/))
+- **Documentation Site:** [https://riaevangelist.github.io/roshi-linkedin-mcp/](https://riaevangelist.github.io/roshi-linkedin-mcp/)
+
+**Licensing:** MIT License; see [LICENSE](LICENSE). Commercial storefront and ecosystem information: [https://roshi.thewizardnexus.com/](https://roshi.thewizardnexus.com/).
