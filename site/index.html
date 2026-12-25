@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" dir="ltr">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -8,23 +8,43 @@
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-  <header class="nav">
+  <a class="skip-link" href="#main-content" data-i18n="skip_main">Skip to main content</a>
+  <header class="nav" role="banner">
     <div class="nav-inner">
       <a class="brand" href="index.html">
         <img src="assets/logo.png" alt="Roshi LinkedIn MCP" />
         <span>Roshi's LinkedIn MCP</span>
       </a>
-      <nav class="links">
-        <a class="active" href="index.html">Overview</a>
-        <a href="surfaces.html">Surfaces &amp; Bridge</a>
-        <a href="tools.html">Tools &amp; CLI</a>
-        <a href="security.html">Privacy &amp; Safety</a>
-        <a href="https://github.com/RIAEvangelist/roshi-linkedin-mcp" target="_blank" rel="noopener">GitHub</a>
+      <div class="nav-controls">
+        <label class="sr-only" for="site-lang-select" data-i18n="lang_label">Language</label>
+        <select id="site-lang-select" class="lang-select" aria-label="Language selector">
+          <option value="en">EN</option>
+          <option value="es">ES</option>
+          <option value="fr">FR</option>
+          <option value="de">DE</option>
+          <option value="ja">JA</option>
+          <option value="ko">KO</option>
+          <option value="zh">ZH</option>
+          <option value="ar">AR</option>
+          <option value="pt">PT</option>
+          <option value="hi">HI</option>
+        </select>
+        <button id="nav-toggle" type="button" class="nav-toggle" aria-expanded="false" aria-controls="nav-links" aria-label="Toggle navigation menu">☰</button>
+      </div>
+      <nav class="nav-actions" aria-label="Primary navigation">
+        <div id="nav-links" class="links">
+          <a class="active" aria-current="page" href="index.html" data-i18n="nav_overview">Overview</a>
+          <a href="surfaces.html" data-i18n="nav_surfaces">Surfaces &amp; Bridge</a>
+          <a href="tools.html" data-i18n="nav_tools">Tools &amp; CLI</a>
+          <a href="security.html" data-i18n="nav_security">Privacy &amp; Safety</a>
+          <a href="https://github.com/RIAEvangelist/roshi-linkedin-mcp" target="_blank" rel="noopener" data-i18n="nav_github">GitHub</a>
+        </div>
       </nav>
     </div>
   </header>
+  <div id="site-live-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
 
-  <main class="container">
+  <main id="main-content" class="container" tabindex="-1">
     <section class="hero">
       <img class="hero-banner" src="assets/roshi-linkedin-mcp-header.png" alt="Roshi's LinkedIn MCP Sanctuary Banner" />
       <h1>Roshi's LinkedIn MCP</h1>
@@ -45,30 +65,31 @@
 
     <section class="cards">
       <a class="card" href="surfaces.html">
-        <h3>TWiN's Bridge MV3 First</h3>
+        <h2>TWiN's Bridge MV3 First</h2>
         <p>Connect to your signed-in Chrome or Edge LinkedIn profile with zero CDP remote-debugging prompts, zero browser freezes, and luminous tab-control indicators.</p>
       </a>
       <a class="card" href="surfaces.html#importer">
-        <h3>Offline Export Importer</h3>
+        <h2>Offline Export Importer</h2>
         <p>Ingest LinkedIn "Get a copy of your data" ZIP archives and CSVs (Connections, Messages, Shares, Comments, Profile, Jobs) directly into local SQLite FTS5.</p>
       </a>
       <a class="card" href="security.html">
-        <h3>Dry-Run Safe &amp; CLI-Lockable</h3>
+        <h2>Dry-Run Safe &amp; CLI-Lockable</h2>
         <p>Every outbound post, comment, or DM stages a dry-run preview first. Lock ignore lists, redaction rules, or strict read-only mode from the CLI.</p>
       </a>
       <a class="card" href="tools.html#studio">
-        <h3>LinkedIn Studio Dashboard</h3>
+        <h2>LinkedIn Studio Dashboard</h2>
         <p>Chromeless local desktop app at <code>https://roshi.linkedin.local/</code> with resizable rails, Theater &amp; Fullscreen modes, Zen Mokugyo loader, and opt-in LAN QR sharing.</p>
       </a>
     </section>
   </main>
 
-  <footer class="footer">
+  <footer class="footer" role="contentinfo">
     MIT © <a href="https://github.com/RIAEvangelist">RIAEvangelist (Roshi)</a> ·
     <a href="https://github.com/RIAEvangelist/roshi-linkedin-mcp">GitHub</a> ·
     <a href="https://pypi.org/project/roshi-linkedin-mcp/">PyPI</a> ·
     <a href="https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.RIAEvangelist/roshi-linkedin-mcp">Official MCP Registry</a> ·
     <a href="https://glama.ai/mcp/servers/@RIAEvangelist/roshi-linkedin-mcp">Glama</a>
   </footer>
+  <script src="i18n.js" defer></script>
 </body>
 </html>

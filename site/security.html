@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" dir="ltr">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -8,23 +8,43 @@
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-  <header class="nav">
+  <a class="skip-link" href="#main-content" data-i18n="skip_main">Skip to main content</a>
+  <header class="nav" role="banner">
     <div class="nav-inner">
       <a class="brand" href="index.html">
         <img src="assets/logo.png" alt="Roshi LinkedIn MCP" />
         <span>Roshi's LinkedIn MCP</span>
       </a>
-      <nav class="links">
-        <a href="index.html">Overview</a>
-        <a href="surfaces.html">Surfaces &amp; Bridge</a>
-        <a href="tools.html">Tools &amp; CLI</a>
-        <a class="active" href="security.html">Privacy &amp; Safety</a>
-        <a href="https://github.com/RIAEvangelist/roshi-linkedin-mcp" target="_blank" rel="noopener">GitHub</a>
+      <div class="nav-controls">
+        <label class="sr-only" for="site-lang-select" data-i18n="lang_label">Language</label>
+        <select id="site-lang-select" class="lang-select" aria-label="Language selector">
+          <option value="en">EN</option>
+          <option value="es">ES</option>
+          <option value="fr">FR</option>
+          <option value="de">DE</option>
+          <option value="ja">JA</option>
+          <option value="ko">KO</option>
+          <option value="zh">ZH</option>
+          <option value="ar">AR</option>
+          <option value="pt">PT</option>
+          <option value="hi">HI</option>
+        </select>
+        <button id="nav-toggle" type="button" class="nav-toggle" aria-expanded="false" aria-controls="nav-links" aria-label="Toggle navigation menu">☰</button>
+      </div>
+      <nav class="nav-actions" aria-label="Primary navigation">
+        <div id="nav-links" class="links">
+          <a href="index.html" data-i18n="nav_overview">Overview</a>
+          <a href="surfaces.html" data-i18n="nav_surfaces">Surfaces &amp; Bridge</a>
+          <a href="tools.html" data-i18n="nav_tools">Tools &amp; CLI</a>
+          <a class="active" aria-current="page" href="security.html" data-i18n="nav_security">Privacy &amp; Safety</a>
+          <a href="https://github.com/RIAEvangelist/roshi-linkedin-mcp" target="_blank" rel="noopener" data-i18n="nav_github">GitHub</a>
+        </div>
       </nav>
     </div>
   </header>
+  <div id="site-live-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
 
-  <main class="container">
+  <main id="main-content" class="container" tabindex="-1">
     <h1>Privacy, Security &amp; Ethical Guardrails</h1>
     <p class="lead">Designed from day one for 100% local ownership, explicit human confirmation, and zero credential leakage.</p>
 
@@ -40,9 +60,10 @@
     </section>
   </main>
 
-  <footer class="footer">
+  <footer class="footer" role="contentinfo">
     MIT © <a href="https://github.com/RIAEvangelist">RIAEvangelist (Roshi)</a> ·
     <a href="https://github.com/RIAEvangelist/roshi-linkedin-mcp">GitHub Repository</a>
   </footer>
+  <script src="i18n.js" defer></script>
 </body>
 </html>

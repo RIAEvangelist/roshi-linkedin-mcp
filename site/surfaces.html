@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" dir="ltr">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -8,30 +8,51 @@
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-  <header class="nav">
+  <a class="skip-link" href="#main-content" data-i18n="skip_main">Skip to main content</a>
+  <header class="nav" role="banner">
     <div class="nav-inner">
       <a class="brand" href="index.html">
         <img src="assets/logo.png" alt="Roshi LinkedIn MCP" />
         <span>Roshi's LinkedIn MCP</span>
       </a>
-      <nav class="links">
-        <a href="index.html">Overview</a>
-        <a class="active" href="surfaces.html">Surfaces &amp; Bridge</a>
-        <a href="tools.html">Tools &amp; CLI</a>
-        <a href="security.html">Privacy &amp; Safety</a>
-        <a href="https://github.com/RIAEvangelist/roshi-linkedin-mcp" target="_blank" rel="noopener">GitHub</a>
+      <div class="nav-controls">
+        <label class="sr-only" for="site-lang-select" data-i18n="lang_label">Language</label>
+        <select id="site-lang-select" class="lang-select" aria-label="Language selector">
+          <option value="en">EN</option>
+          <option value="es">ES</option>
+          <option value="fr">FR</option>
+          <option value="de">DE</option>
+          <option value="ja">JA</option>
+          <option value="ko">KO</option>
+          <option value="zh">ZH</option>
+          <option value="ar">AR</option>
+          <option value="pt">PT</option>
+          <option value="hi">HI</option>
+        </select>
+        <button id="nav-toggle" type="button" class="nav-toggle" aria-expanded="false" aria-controls="nav-links" aria-label="Toggle navigation menu">☰</button>
+      </div>
+      <nav class="nav-actions" aria-label="Primary navigation">
+        <div id="nav-links" class="links">
+          <a href="index.html" data-i18n="nav_overview">Overview</a>
+          <a class="active" aria-current="page" href="surfaces.html" data-i18n="nav_surfaces">Surfaces &amp; Bridge</a>
+          <a href="tools.html" data-i18n="nav_tools">Tools &amp; CLI</a>
+          <a href="security.html" data-i18n="nav_security">Privacy &amp; Safety</a>
+          <a href="https://github.com/RIAEvangelist/roshi-linkedin-mcp" target="_blank" rel="noopener" data-i18n="nav_github">GitHub</a>
+        </div>
       </nav>
     </div>
   </header>
+  <div id="site-live-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
 
-  <main class="container">
+  <main id="main-content" class="container" tabindex="-1">
     <h1>LinkedIn Surfaces &amp; TWiN's Bridge MV3</h1>
     <p class="lead">One local SHA-256 SQLite FTS5 vault unifying live TWiN's Bridge sessions, optional official LinkedIn REST API credentials, and offline LinkedIn Data Export archives.</p>
 
-    <div class="table-wrap">
+    <div class="table-wrap" role="region" tabindex="0" aria-labelledby="surfaces-table-caption">
       <table>
+        <caption id="surfaces-table-caption">LinkedIn surfaces across TWiN's Bridge, REST API, and offline exports</caption>
         <thead>
-          <tr><th>Surface</th><th>Live TWiN's Bridge</th><th>Official REST API</th><th>Offline Export</th></tr>
+          <tr><th scope="col">Surface</th><th scope="col">Live TWiN's Bridge</th><th scope="col">Official REST API</th><th scope="col">Offline Export</th></tr>
         </thead>
         <tbody>
           <tr><td><strong>Feed &amp; Posts</strong></td><td>Home feed, recent activity, post reactions, dry-run posting &amp; comments</td><td><code>/rest/posts</code> publishing</td><td><code>Shares.csv</code>, <code>Comments.csv</code></td></tr>
@@ -52,9 +73,10 @@
     </section>
   </main>
 
-  <footer class="footer">
+  <footer class="footer" role="contentinfo">
     MIT © <a href="https://github.com/RIAEvangelist">RIAEvangelist (Roshi)</a> ·
     <a href="https://github.com/RIAEvangelist/roshi-linkedin-mcp">GitHub Repository</a>
   </footer>
+  <script src="i18n.js" defer></script>
 </body>
 </html>
