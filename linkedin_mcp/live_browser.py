@@ -18,6 +18,7 @@ import html
 import json
 import os
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,18 @@ AUTH_PREFS_FILENAME = "auth_preferences.json"
 
 _LINKEDIN_PREFIXES = ["https://www.linkedin.com/", "https://linkedin.com/"]
 _VIDEO_EXTS = (".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v")
+_PROFILE_BRIDGE_LOCKS_GUARD = threading.Lock()
+_PROFILE_BRIDGE_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+
+
+def _get_profile_bridge_lock(browser_id: str, profile_directory: str) -> threading.Lock:
+    key = (str(browser_id or "").strip().lower(), str(profile_directory or "").strip().lower())
+    with _PROFILE_BRIDGE_LOCKS_GUARD:
+        lock = _PROFILE_BRIDGE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PROFILE_BRIDGE_LOCKS[key] = lock
+        return lock
 _IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
 _CAPTION_EXTS = (".srt",)
 
@@ -369,17 +382,46 @@ class LinkedInBrowserController:
             profile_directory=pdir,
             account_hint=account_hint or "",
         )
-        _ctx, page, _opened = client.open_context_and_page(
-            target_url,
-            match_prefixes=_LINKEDIN_PREFIXES,
-            activate=activate,
-            service_name=f"{SERVICE_NAME} · {surface_label}",
-            status_text=status_text,
-        )
-        if navigate_if_different and target_url and not page.url.startswith(target_url.rstrip("/")):
-            page.goto(target_url)
-            page.wait_for_timeout(1200)
+        lock_profile = str(session.get("profile_directory") or pdir)
+        with _get_profile_bridge_lock(bid, lock_profile):
+            _ctx, page, opened_new = client.open_context_and_page(
+                target_url,
+                match_prefixes=_LINKEDIN_PREFIXES,
+                activate=activate,
+                service_name=f"{SERVICE_NAME} · {surface_label}",
+                status_text=status_text,
+            )
+            try:
+                setattr(page, "_opened_by_bridge", bool(opened_new))
+            except Exception:
+                pass
+            if navigate_if_different and target_url and not page.url.startswith(target_url.rstrip("/")):
+                try:
+                    page.goto(target_url)
+                    page.wait_for_timeout(1200)
+                except Exception:
+                    self._release_bridge_page(page, keep_open=False)
+                    raise
         return client, page, session
+
+    @staticmethod
+    def _release_bridge_page(page: Any, *, keep_open: bool = False) -> None:
+        """Always clear the agent indicator and close bridge-opened tabs unless preserved for user action."""
+        if page is None:
+            return
+        clear_fn = getattr(page, "clear_indicator", None)
+        if callable(clear_fn):
+            try:
+                clear_fn()
+            except Exception:
+                pass
+        if not keep_open and bool(getattr(page, "_opened_by_bridge", False)):
+            close_fn = getattr(page, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
     # ── Session Connection ───────────────────────────────────────────────────
 
@@ -404,99 +446,105 @@ class LinkedInBrowserController:
             profile_directory=profile_directory,
             account_hint=account_hint,
         )
+        page: Any = None
+        keep_open = False
         try:
-            _client, page, session = self._open_bridge_page(
-                target_url,
-                surface_label=SURFACE_META[surf]["label"],
+            try:
+                _client, page, session = self._open_bridge_page(
+                    target_url,
+                    surface_label=SURFACE_META[surf]["label"],
+                    browser_id=bid,
+                    profile_directory=pdir,
+                    account_hint=account_hint,
+                    status_text="Checking Session…",
+                    activate=activate_tab,
+                    navigate_if_different=False,
+                )
+            except TwinBridgeInstalledButUnavailableError as exc:
+                notify_speech(
+                    f"Roshi, LinkedIn MCP needs {bid} open with TWiN's Bridge active to connect LinkedIn.",
+                    priority="high",
+                )
+                return {
+                    "status": "needs_bridge_attention",
+                    "surface": surf,
+                    "browser": bid,
+                    "profile_directory": pdir,
+                    "error": str(exc),
+                }
+            except Exception as exc:
+                return {
+                    "status": "browser_unavailable",
+                    "surface": surf,
+                    "browser": bid,
+                    "profile_directory": pdir,
+                    "error": str(exc),
+                    "web_url": target_url,
+                }
+
+            cur_url = page.url
+            if _is_login_or_checkpoint(cur_url):
+                keep_open = True
+                notify_speech(
+                    f"Roshi, LinkedIn MCP needs you to sign in or complete verification inside {bid}.",
+                    priority="high",
+                )
+                return {
+                    "status": "needs_user_login",
+                    "surface": surf,
+                    "browser": bid,
+                    "profile_directory": pdir,
+                    "current_url": cur_url,
+                    "message": f"Please sign into LinkedIn inside your open {bid} window, then retry.",
+                }
+
+            identity = page.evaluate(
+                """
+                () => {
+                  const profileLink = document.querySelector('a[href*="/in/"]');
+                  const nameEl =
+                    document.querySelector('.feed-identity-module__actor-meta a, .profile-card-name, h1.text-heading-xlarge, .global-nav__me-photo');
+                  const headlineEl =
+                    document.querySelector('.feed-identity-module__headline, .profile-card-headline, .text-body-medium.break-words');
+                  const name = (nameEl && (nameEl.getAttribute('alt') || nameEl.innerText || '')).trim();
+                  const headline = (headlineEl && (headlineEl.innerText || '')).trim();
+                  const href = profileLink ? profileLink.href : '';
+                  return { name, headline, profile_url: href, page_title: document.title, url: location.href };
+                }
+                """
+            ) or {}
+
+            profile_name = str(
+                identity.get("name")
+                or session.get("profile_display_name")
+                or session.get("profile_email")
+                or pdir
+                or "LinkedIn Member"
+            ).strip()
+            handle = ""
+            prof_url = str(identity.get("profile_url") or "")
+            if "/in/" in prof_url:
+                handle = prof_url.split("/in/", 1)[1].split("?", 1)[0].strip("/")
+            account = self.vault.upsert_account(
+                handle=handle or str(session.get("profile_email") or pdir or "default"),
+                display_name=profile_name,
+                headline=str(identity.get("headline") or ""),
+                profile_url=prof_url,
+                connection_mode="twin_bridge",
                 browser_id=bid,
-                profile_directory=pdir,
-                account_hint=account_hint,
-                status_text="Checking Session…",
-                activate=activate_tab,
-                navigate_if_different=False,
-            )
-        except TwinBridgeInstalledButUnavailableError as exc:
-            notify_speech(
-                f"Roshi, LinkedIn MCP needs {bid} open with TWiN's Bridge active to connect LinkedIn.",
-                priority="high",
+                profile_directory=str(session.get("profile_directory") or pdir),
+                status="connected",
+                metadata={"last_url": cur_url, "page_title": identity.get("page_title", "")},
             )
             return {
-                "status": "needs_bridge_attention",
+                "status": "connected",
+                "connection_mode": "twin_bridge",
                 "surface": surf,
-                "browser": bid,
-                "profile_directory": pdir,
-                "error": str(exc),
-            }
-        except Exception as exc:
-            return {
-                "status": "browser_unavailable",
-                "surface": surf,
-                "browser": bid,
-                "profile_directory": pdir,
-                "error": str(exc),
-                "web_url": target_url,
-            }
-
-        cur_url = page.url
-        if _is_login_or_checkpoint(cur_url):
-            notify_speech(
-                f"Roshi, LinkedIn MCP needs you to sign in or complete verification inside {bid}.",
-                priority="high",
-            )
-            return {
-                "status": "needs_user_login",
-                "surface": surf,
-                "browser": bid,
-                "profile_directory": pdir,
+                "account": account,
                 "current_url": cur_url,
-                "message": f"Please sign into LinkedIn inside your open {bid} window, then retry.",
             }
-
-        identity = page.evaluate(
-            """
-            () => {
-              const profileLink = document.querySelector('a[href*="/in/"]');
-              const nameEl =
-                document.querySelector('.feed-identity-module__actor-meta a, .profile-card-name, h1.text-heading-xlarge, .global-nav__me-photo');
-              const headlineEl =
-                document.querySelector('.feed-identity-module__headline, .profile-card-headline, .text-body-medium.break-words');
-              const name = (nameEl && (nameEl.getAttribute('alt') || nameEl.innerText || '')).trim();
-              const headline = (headlineEl && (headlineEl.innerText || '')).trim();
-              const href = profileLink ? profileLink.href : '';
-              return { name, headline, profile_url: href, page_title: document.title, url: location.href };
-            }
-            """
-        ) or {}
-
-        profile_name = str(
-            identity.get("name")
-            or session.get("profile_display_name")
-            or session.get("profile_email")
-            or pdir
-            or "LinkedIn Member"
-        ).strip()
-        handle = ""
-        prof_url = str(identity.get("profile_url") or "")
-        if "/in/" in prof_url:
-            handle = prof_url.split("/in/", 1)[1].split("?", 1)[0].strip("/")
-        account = self.vault.upsert_account(
-            handle=handle or str(session.get("profile_email") or pdir or "default"),
-            display_name=profile_name,
-            headline=str(identity.get("headline") or ""),
-            profile_url=prof_url,
-            connection_mode="twin_bridge",
-            browser_id=bid,
-            profile_directory=str(session.get("profile_directory") or pdir),
-            status="connected",
-            metadata={"last_url": cur_url, "page_title": identity.get("page_title", "")},
-        )
-        return {
-            "status": "connected",
-            "connection_mode": "twin_bridge",
-            "surface": surf,
-            "account": account,
-            "current_url": cur_url,
-        }
+        finally:
+            self._release_bridge_page(page, keep_open=keep_open)
 
     # ── Read-Only Live Sync Across LinkedIn Surfaces ─────────────────────────
 
@@ -521,307 +569,313 @@ class LinkedInBrowserController:
         if surf == "network" and not target_url:
             nav_url = "https://www.linkedin.com/mynetwork/invite-connect/connections/"
 
+        page: Any = None
+        keep_open = False
         try:
-            _client, page, session = self._open_bridge_page(
-                nav_url,
-                surface_label=SURFACE_META[surf]["label"],
-                browser_id=browser_id,
-                profile_directory=profile_directory,
-                account_hint=account_hint,
-                status_text=f"Syncing {SURFACE_META[surf]['label']}…",
-                activate=False,
-                navigate_if_different=True,
+            try:
+                _client, page, session = self._open_bridge_page(
+                    nav_url,
+                    surface_label=SURFACE_META[surf]["label"],
+                    browser_id=browser_id,
+                    profile_directory=profile_directory,
+                    account_hint=account_hint,
+                    status_text=f"Syncing {SURFACE_META[surf]['label']}…",
+                    activate=False,
+                    navigate_if_different=True,
+                )
+            except Exception as exc:
+                return {"status": "sync_unavailable", "surface": surf, "error": str(exc)}
+
+            cur_url = page.url
+            if _is_login_or_checkpoint(cur_url):
+                keep_open = True
+                return {
+                    "status": "needs_user_login",
+                    "surface": surf,
+                    "current_url": cur_url,
+                    "message": "Sign into LinkedIn in your browser first, then retry.",
+                }
+
+            account_id = f"linkedin:{str(session.get('profile_directory') or 'default').lower().replace(' ', '_')}"
+            self.vault.upsert_account(
+                account_id=account_id,
+                display_name=f"LinkedIn ({session.get('profile_display_name') or session.get('profile_directory') or 'Live'})",
+                connection_mode="twin_bridge",
+                browser_id=str(session.get("browser") or "chrome"),
+                profile_directory=str(session.get("profile_directory") or ""),
+                status="connected",
             )
-        except Exception as exc:
-            return {"status": "sync_unavailable", "surface": surf, "error": str(exc)}
 
-        cur_url = page.url
-        if _is_login_or_checkpoint(cur_url):
-            return {
-                "status": "needs_user_login",
-                "surface": surf,
-                "current_url": cur_url,
-                "message": "Sign into LinkedIn in your browser first, then retry.",
-            }
+            js_extract = """
+            (arg) => {
+              const surf = arg.surface;
+              const lim = arg.limit || 25;
+              const items = [];
+              const clean = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
+              const parseNum = (s) => {
+                const m = String(s || '').replace(/,/g, '').match(/(\\d+(?:\\.\\d+)?)/);
+                return m ? parseFloat(m[1]) : 0;
+              };
 
-        account_id = f"linkedin:{str(session.get('profile_directory') or 'default').lower().replace(' ', '_')}"
-        self.vault.upsert_account(
-            account_id=account_id,
-            display_name=f"LinkedIn ({session.get('profile_display_name') or session.get('profile_directory') or 'Live'})",
-            connection_mode="twin_bridge",
-            browser_id=str(session.get("browser") or "chrome"),
-            profile_directory=str(session.get("profile_directory") or ""),
-            status="connected",
-        )
-
-        js_extract = """
-        (arg) => {
-          const surf = arg.surface;
-          const lim = arg.limit || 25;
-          const items = [];
-          const clean = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
-          const parseNum = (s) => {
-            const m = String(s || '').replace(/,/g, '').match(/(\\d+(?:\\.\\d+)?)/);
-            return m ? parseFloat(m[1]) : 0;
-          };
-
-          if (surf === 'messaging') {
-            const rows = document.querySelectorAll(
-              'li.msg-conversation-listitem, .msg-conversations-container__convo-item, a[href*="/messaging/thread/"]'
-            );
-            for (const el of rows) {
-              const nameEl = el.querySelector('.msg-conversation-listitem__participant-names, h3, .truncate');
-              const snipEl = el.querySelector('.msg-conversation-card__message-snippet-body, p');
-              const timeEl = el.querySelector('time');
-              const linkEl = el.tagName === 'A' ? el : el.querySelector('a[href*="/messaging/thread/"]');
-              const title = clean(nameEl ? nameEl.innerText : (el.innerText || '').split('\\n')[0]);
-              const snippet = clean(snipEl ? snipEl.innerText : '');
-              if (!title) continue;
-              items.push({
-                kind: 'conversation',
-                title: title.slice(0, 140),
-                snippet: snippet.slice(0, 280),
-                timestamp: clean(timeEl ? (timeEl.getAttribute('datetime') || timeEl.innerText) : ''),
-                thread_url: linkEl ? linkEl.href : ''
-              });
-              if (items.length >= lim) break;
-            }
-            const msgBubbles = document.querySelectorAll('.msg-s-event-listitem, .msg-s-message-list__event');
-            for (const b of msgBubbles) {
-              const sender = clean((b.querySelector('.msg-s-message-group__name, .msg-s-message-group__profile-link') || {}).innerText);
-              const body = clean((b.querySelector('.msg-s-event-listitem__body, p') || {}).innerText);
-              const t = clean((b.querySelector('time') || {}).innerText);
-              if (body) {
-                items.push({ kind: 'message', sender: sender || 'Participant', body: body.slice(0, 2000), sent_at: t, thread_url: location.href });
+              if (surf === 'messaging') {
+                const rows = document.querySelectorAll(
+                  'li.msg-conversation-listitem, .msg-conversations-container__convo-item, a[href*="/messaging/thread/"]'
+                );
+                for (const el of rows) {
+                  const nameEl = el.querySelector('.msg-conversation-listitem__participant-names, h3, .truncate');
+                  const snipEl = el.querySelector('.msg-conversation-card__message-snippet-body, p');
+                  const timeEl = el.querySelector('time');
+                  const linkEl = el.tagName === 'A' ? el : el.querySelector('a[href*="/messaging/thread/"]');
+                  const title = clean(nameEl ? nameEl.innerText : (el.innerText || '').split('\\n')[0]);
+                  const snippet = clean(snipEl ? snipEl.innerText : '');
+                  if (!title) continue;
+                  items.push({
+                    kind: 'conversation',
+                    title: title.slice(0, 140),
+                    snippet: snippet.slice(0, 280),
+                    timestamp: clean(timeEl ? (timeEl.getAttribute('datetime') || timeEl.innerText) : ''),
+                    thread_url: linkEl ? linkEl.href : ''
+                  });
+                  if (items.length >= lim) break;
+                }
+                const msgBubbles = document.querySelectorAll('.msg-s-event-listitem, .msg-s-message-list__event');
+                for (const b of msgBubbles) {
+                  const sender = clean((b.querySelector('.msg-s-message-group__name, .msg-s-message-group__profile-link') || {}).innerText);
+                  const body = clean((b.querySelector('.msg-s-event-listitem__body, p') || {}).innerText);
+                  const t = clean((b.querySelector('time') || {}).innerText);
+                  if (body) {
+                    items.push({ kind: 'message', sender: sender || 'Participant', body: body.slice(0, 2000), sent_at: t, thread_url: location.href });
+                  }
+                }
+              } else if (surf === 'network') {
+                const cards = document.querySelectorAll('.mn-connection-card, li.invitation-card, .discover-entity-type-card');
+                for (const c of cards) {
+                  const nameEl = c.querySelector('.mn-connection-card__name, .invitation-card__title, a[href*="/in/"]');
+                  const occEl = c.querySelector('.mn-connection-card__occupation, .invitation-card__subtitle');
+                  const linkEl = c.querySelector('a[href*="/in/"]');
+                  const timeEl = c.querySelector('time');
+                  const name = clean(nameEl ? nameEl.innerText : '');
+                  if (!name) continue;
+                  items.push({
+                    kind: 'connection',
+                    full_name: name.slice(0, 140),
+                    position: clean(occEl ? occEl.innerText : '').slice(0, 200),
+                    profile_url: linkEl ? linkEl.href.split('?')[0] : '',
+                    connected_on: clean(timeEl ? timeEl.innerText : ''),
+                    status: c.classList.contains('invitation-card') ? 'pending_invitation' : 'connected'
+                  });
+                  if (items.length >= lim) break;
+                }
+              } else if (surf === 'jobs') {
+                const cards = document.querySelectorAll('.job-card-container, li.jobs-search-results__list-item, .entity-result');
+                for (const c of cards) {
+                  const titleEl = c.querySelector('a.job-card-list__title, .job-card-container__link, a[href*="/jobs/view/"]');
+                  const compEl = c.querySelector('.job-card-container__primary-description, .artdeco-entity-lockup__subtitle');
+                  const locEl = c.querySelector('.job-card-container__metadata-item, .artdeco-entity-lockup__caption');
+                  const title = clean(titleEl ? titleEl.innerText : '');
+                  if (!title) continue;
+                  items.push({
+                    kind: 'job',
+                    title: title.slice(0, 180),
+                    company: clean(compEl ? compEl.innerText : '').slice(0, 140),
+                    location: clean(locEl ? locEl.innerText : '').slice(0, 140),
+                    job_url: titleEl && titleEl.href ? titleEl.href.split('?')[0] : ''
+                  });
+                  if (items.length >= lim) break;
+                }
+              } else if (surf === 'notifications') {
+                const cards = document.querySelectorAll('article.nt-card, .nt-card-list__item');
+                for (const c of cards) {
+                  const txt = clean(c.innerText);
+                  if (!txt || txt.length < 5) continue;
+                  const linkEl = c.querySelector('a[href]');
+                  items.push({
+                    kind: 'notification',
+                    body: txt.slice(0, 600),
+                    target_url: linkEl ? linkEl.href : '',
+                    is_read: !c.classList.contains('nt-card--unread')
+                  });
+                  if (items.length >= lim) break;
+                }
+              } else if (surf === 'analytics') {
+                const cards = document.querySelectorAll('.pcd-analytics-view-item, .analytics-card, a[href*="/analytics/"]');
+                for (const c of cards) {
+                  const txt = clean(c.innerText);
+                  if (!txt) continue;
+                  const num = parseNum(txt);
+                  items.push({ kind: 'insight', metric_name: txt.slice(0, 100), metric_value: num });
+                  if (items.length >= lim) break;
+                }
+              } else if (surf === 'profile') {
+                const name = clean((document.querySelector('h1.text-heading-xlarge, h1') || {}).innerText);
+                const headline = clean((document.querySelector('.text-body-medium.break-words') || {}).innerText);
+                const location = clean((document.querySelector('.text-body-small.inline.t-black--light.break-words') || {}).innerText);
+                const aboutEl = document.querySelector('#about ~ .display-flex, section[data-section="summary"]');
+                items.push({
+                  kind: 'profile',
+                  profile_type: location.href.includes('/company/') ? 'company' : 'member',
+                  full_name: name || document.title.replace(/\\s*\\|\\s*LinkedIn.*$/i, ''),
+                  headline,
+                  location,
+                  about: clean(aboutEl ? aboutEl.innerText : '').slice(0, 2000),
+                  profile_url: location.href.split('?')[0]
+                });
+              } else {
+                const posts = document.querySelectorAll(
+                  'div.feed-shared-update-v2, article[data-urn], div[data-urn^="urn:li:activity:"], div[data-urn^="urn:li:ugcPost:"]'
+                );
+                for (const p of posts) {
+                  const authorEl = p.querySelector('.update-components-actor__name span[aria-hidden="true"], .update-components-actor__title');
+                  const headEl = p.querySelector('.update-components-actor__description span[aria-hidden="true"]');
+                  const bodyEl = p.querySelector('.feed-shared-update-v2__description, .update-components-text');
+                  const body = clean(bodyEl ? bodyEl.innerText : p.innerText);
+                  if (!body || body.length < 6) continue;
+                  const urn = p.getAttribute('data-urn') || '';
+                  const linkEl = p.querySelector('a[href*="/feed/update/"], a[href*="/posts/"]');
+                  const likesEl = p.querySelector('.social-details-social-counts__reactions-count');
+                  items.push({
+                    kind: 'post',
+                    post_urn: urn,
+                    author_name: clean(authorEl ? authorEl.innerText : 'LinkedIn Member').slice(0, 120),
+                    author_headline: clean(headEl ? headEl.innerText : '').slice(0, 180),
+                    body: body.slice(0, 2500),
+                    permalink: linkEl ? linkEl.href.split('?')[0] : (urn ? 'https://www.linkedin.com/feed/update/' + urn + '/' : ''),
+                    likes_count: parseNum(likesEl ? likesEl.innerText : '0')
+                  });
+                  if (items.length >= lim) break;
+                }
               }
+              return { url: location.href, title: document.title, count: items.length, items };
             }
-          } else if (surf === 'network') {
-            const cards = document.querySelectorAll('.mn-connection-card, li.invitation-card, .discover-entity-type-card');
-            for (const c of cards) {
-              const nameEl = c.querySelector('.mn-connection-card__name, .invitation-card__title, a[href*="/in/"]');
-              const occEl = c.querySelector('.mn-connection-card__occupation, .invitation-card__subtitle');
-              const linkEl = c.querySelector('a[href*="/in/"]');
-              const timeEl = c.querySelector('time');
-              const name = clean(nameEl ? nameEl.innerText : '');
-              if (!name) continue;
-              items.push({
-                kind: 'connection',
-                full_name: name.slice(0, 140),
-                position: clean(occEl ? occEl.innerText : '').slice(0, 200),
-                profile_url: linkEl ? linkEl.href.split('?')[0] : '',
-                connected_on: clean(timeEl ? timeEl.innerText : ''),
-                status: c.classList.contains('invitation-card') ? 'pending_invitation' : 'connected'
-              });
-              if (items.length >= lim) break;
-            }
-          } else if (surf === 'jobs') {
-            const cards = document.querySelectorAll('.job-card-container, li.jobs-search-results__list-item, .entity-result');
-            for (const c of cards) {
-              const titleEl = c.querySelector('a.job-card-list__title, .job-card-container__link, a[href*="/jobs/view/"]');
-              const compEl = c.querySelector('.job-card-container__primary-description, .artdeco-entity-lockup__subtitle');
-              const locEl = c.querySelector('.job-card-container__metadata-item, .artdeco-entity-lockup__caption');
-              const title = clean(titleEl ? titleEl.innerText : '');
-              if (!title) continue;
-              items.push({
-                kind: 'job',
-                title: title.slice(0, 180),
-                company: clean(compEl ? compEl.innerText : '').slice(0, 140),
-                location: clean(locEl ? locEl.innerText : '').slice(0, 140),
-                job_url: titleEl && titleEl.href ? titleEl.href.split('?')[0] : ''
-              });
-              if (items.length >= lim) break;
-            }
-          } else if (surf === 'notifications') {
-            const cards = document.querySelectorAll('article.nt-card, .nt-card-list__item');
-            for (const c of cards) {
-              const txt = clean(c.innerText);
-              if (!txt || txt.length < 5) continue;
-              const linkEl = c.querySelector('a[href]');
-              items.push({
-                kind: 'notification',
-                body: txt.slice(0, 600),
-                target_url: linkEl ? linkEl.href : '',
-                is_read: !c.classList.contains('nt-card--unread')
-              });
-              if (items.length >= lim) break;
-            }
-          } else if (surf === 'analytics') {
-            const cards = document.querySelectorAll('.pcd-analytics-view-item, .analytics-card, a[href*="/analytics/"]');
-            for (const c of cards) {
-              const txt = clean(c.innerText);
-              if (!txt) continue;
-              const num = parseNum(txt);
-              items.push({ kind: 'insight', metric_name: txt.slice(0, 100), metric_value: num });
-              if (items.length >= lim) break;
-            }
-          } else if (surf === 'profile') {
-            const name = clean((document.querySelector('h1.text-heading-xlarge, h1') || {}).innerText);
-            const headline = clean((document.querySelector('.text-body-medium.break-words') || {}).innerText);
-            const location = clean((document.querySelector('.text-body-small.inline.t-black--light.break-words') || {}).innerText);
-            const aboutEl = document.querySelector('#about ~ .display-flex, section[data-section="summary"]');
-            items.push({
-              kind: 'profile',
-              profile_type: location.href.includes('/company/') ? 'company' : 'member',
-              full_name: name || document.title.replace(/\\s*\\|\\s*LinkedIn.*$/i, ''),
-              headline,
-              location,
-              about: clean(aboutEl ? aboutEl.innerText : '').slice(0, 2000),
-              profile_url: location.href.split('?')[0]
-            });
-          } else {
-            const posts = document.querySelectorAll(
-              'div.feed-shared-update-v2, article[data-urn], div[data-urn^="urn:li:activity:"], div[data-urn^="urn:li:ugcPost:"]'
-            );
-            for (const p of posts) {
-              const authorEl = p.querySelector('.update-components-actor__name span[aria-hidden="true"], .update-components-actor__title');
-              const headEl = p.querySelector('.update-components-actor__description span[aria-hidden="true"]');
-              const bodyEl = p.querySelector('.feed-shared-update-v2__description, .update-components-text');
-              const body = clean(bodyEl ? bodyEl.innerText : p.innerText);
-              if (!body || body.length < 6) continue;
-              const urn = p.getAttribute('data-urn') || '';
-              const linkEl = p.querySelector('a[href*="/feed/update/"], a[href*="/posts/"]');
-              const likesEl = p.querySelector('.social-details-social-counts__reactions-count');
-              items.push({
-                kind: 'post',
-                post_urn: urn,
-                author_name: clean(authorEl ? authorEl.innerText : 'LinkedIn Member').slice(0, 120),
-                author_headline: clean(headEl ? headEl.innerText : '').slice(0, 180),
-                body: body.slice(0, 2500),
-                permalink: linkEl ? linkEl.href.split('?')[0] : (urn ? 'https://www.linkedin.com/feed/update/' + urn + '/' : ''),
-                likes_count: parseNum(likesEl ? likesEl.innerText : '0')
-              });
-              if (items.length >= lim) break;
-            }
-          }
-          return { url: location.href, title: document.title, count: items.length, items };
-        }
-        """
+            """
 
-        extracted = page.evaluate(js_extract, {"surface": surf, "limit": int(limit)}) or {}
-        counts = {
-            "posts": 0,
-            "conversations": 0,
-            "messages": 0,
-            "connections": 0,
-            "jobs": 0,
-            "notifications": 0,
-            "insights": 0,
-            "profiles": 0,
-        }
-        active_thread_id = ""
-        for item in extracted.get("items") or []:
-            kind = item.get("kind")
-            if kind == "conversation":
-                conv = self.vault.upsert_conversation(
-                    account_id=account_id,
-                    external_thread_id=str(item.get("thread_url") or "")[:120],
-                    title=str(item.get("title") or "LinkedIn Thread")[:160],
-                    last_snippet=str(item.get("snippet") or "")[:280],
-                    last_message_at=str(item.get("timestamp") or ""),
-                    thread_url=str(item.get("thread_url") or ""),
-                    source="twin_bridge",
-                )
-                active_thread_id = conv["conversation_id"]
-                counts["conversations"] += 1
-            elif kind == "message":
-                conv_id = active_thread_id or self.vault.upsert_conversation(
-                    account_id=account_id,
-                    external_thread_id=str(item.get("thread_url") or cur_url)[:120],
-                    title=str(item.get("sender") or "Active Thread"),
-                    thread_url=str(item.get("thread_url") or cur_url),
-                )["conversation_id"]
-                self.vault.upsert_message(
-                    conversation_id=conv_id,
-                    account_id=account_id,
-                    sender_name=str(item.get("sender") or "Participant"),
-                    body=str(item.get("body") or ""),
-                    sent_at=str(item.get("sent_at") or ""),
-                    source="twin_bridge",
-                )
-                counts["messages"] += 1
-            elif kind == "connection":
-                self.vault.upsert_connection(
-                    account_id=account_id,
-                    full_name=str(item.get("full_name") or ""),
-                    position=str(item.get("position") or ""),
-                    profile_url=str(item.get("profile_url") or ""),
-                    connected_on=str(item.get("connected_on") or ""),
-                    status=str(item.get("status") or "connected"),
-                    source="twin_bridge",
-                )
-                counts["connections"] += 1
-            elif kind == "job":
-                self.vault.upsert_job(
-                    account_id=account_id,
-                    title=str(item.get("title") or ""),
-                    company=str(item.get("company") or ""),
-                    location=str(item.get("location") or ""),
-                    job_url=str(item.get("job_url") or ""),
-                    status="discovered",
-                    source="twin_bridge",
-                )
-                counts["jobs"] += 1
-            elif kind == "notification":
-                self.vault.upsert_notification(
-                    account_id=account_id,
-                    body=str(item.get("body") or ""),
-                    target_url=str(item.get("target_url") or ""),
-                    is_read=bool(item.get("is_read", False)),
-                    source="twin_bridge",
-                )
-                counts["notifications"] += 1
-            elif kind == "insight":
-                self.vault.record_insight(
-                    account_id=account_id,
-                    surface="analytics",
-                    metric_name=str(item.get("metric_name") or "metric"),
-                    metric_value=float(item.get("metric_value") or 0),
-                )
-                counts["insights"] += 1
-            elif kind == "profile":
-                self.vault.upsert_profile(
-                    profile_url=str(item.get("profile_url") or cur_url),
-                    profile_type=str(item.get("profile_type") or "member"),
-                    full_name=str(item.get("full_name") or ""),
-                    headline=str(item.get("headline") or ""),
-                    location=str(item.get("location") or ""),
-                    about=str(item.get("about") or ""),
-                    source="twin_bridge",
-                )
-                counts["profiles"] += 1
-            elif kind == "post":
-                self.vault.upsert_post(
-                    account_id=account_id,
-                    surface=surf if surf in ("feed", "posts", "company_pages") else "feed",
-                    post_urn=str(item.get("post_urn") or ""),
-                    author_name=str(item.get("author_name") or ""),
-                    author_headline=str(item.get("author_headline") or ""),
-                    body=str(item.get("body") or ""),
-                    permalink=str(item.get("permalink") or ""),
-                    likes_count=int(item.get("likes_count") or 0),
-                    source="twin_bridge",
-                )
-                counts["posts"] += 1
+            extracted = page.evaluate(js_extract, {"surface": surf, "limit": int(limit)}) or {}
+            counts = {
+                "posts": 0,
+                "conversations": 0,
+                "messages": 0,
+                "connections": 0,
+                "jobs": 0,
+                "notifications": 0,
+                "insights": 0,
+                "profiles": 0,
+            }
+            active_thread_id = ""
+            for item in extracted.get("items") or []:
+                kind = item.get("kind")
+                if kind == "conversation":
+                    conv = self.vault.upsert_conversation(
+                        account_id=account_id,
+                        external_thread_id=str(item.get("thread_url") or "")[:120],
+                        title=str(item.get("title") or "LinkedIn Thread")[:160],
+                        last_snippet=str(item.get("snippet") or "")[:280],
+                        last_message_at=str(item.get("timestamp") or ""),
+                        thread_url=str(item.get("thread_url") or ""),
+                        source="twin_bridge",
+                    )
+                    active_thread_id = conv["conversation_id"]
+                    counts["conversations"] += 1
+                elif kind == "message":
+                    conv_id = active_thread_id or self.vault.upsert_conversation(
+                        account_id=account_id,
+                        external_thread_id=str(item.get("thread_url") or cur_url)[:120],
+                        title=str(item.get("sender") or "Active Thread"),
+                        thread_url=str(item.get("thread_url") or cur_url),
+                    )["conversation_id"]
+                    self.vault.upsert_message(
+                        conversation_id=conv_id,
+                        account_id=account_id,
+                        sender_name=str(item.get("sender") or "Participant"),
+                        body=str(item.get("body") or ""),
+                        sent_at=str(item.get("sent_at") or ""),
+                        source="twin_bridge",
+                    )
+                    counts["messages"] += 1
+                elif kind == "connection":
+                    self.vault.upsert_connection(
+                        account_id=account_id,
+                        full_name=str(item.get("full_name") or ""),
+                        position=str(item.get("position") or ""),
+                        profile_url=str(item.get("profile_url") or ""),
+                        connected_on=str(item.get("connected_on") or ""),
+                        status=str(item.get("status") or "connected"),
+                        source="twin_bridge",
+                    )
+                    counts["connections"] += 1
+                elif kind == "job":
+                    self.vault.upsert_job(
+                        account_id=account_id,
+                        title=str(item.get("title") or ""),
+                        company=str(item.get("company") or ""),
+                        location=str(item.get("location") or ""),
+                        job_url=str(item.get("job_url") or ""),
+                        status="discovered",
+                        source="twin_bridge",
+                    )
+                    counts["jobs"] += 1
+                elif kind == "notification":
+                    self.vault.upsert_notification(
+                        account_id=account_id,
+                        body=str(item.get("body") or ""),
+                        target_url=str(item.get("target_url") or ""),
+                        is_read=bool(item.get("is_read", False)),
+                        source="twin_bridge",
+                    )
+                    counts["notifications"] += 1
+                elif kind == "insight":
+                    self.vault.record_insight(
+                        account_id=account_id,
+                        surface="analytics",
+                        metric_name=str(item.get("metric_name") or "metric"),
+                        metric_value=float(item.get("metric_value") or 0),
+                    )
+                    counts["insights"] += 1
+                elif kind == "profile":
+                    self.vault.upsert_profile(
+                        profile_url=str(item.get("profile_url") or cur_url),
+                        profile_type=str(item.get("profile_type") or "member"),
+                        full_name=str(item.get("full_name") or ""),
+                        headline=str(item.get("headline") or ""),
+                        location=str(item.get("location") or ""),
+                        about=str(item.get("about") or ""),
+                        source="twin_bridge",
+                    )
+                    counts["profiles"] += 1
+                elif kind == "post":
+                    self.vault.upsert_post(
+                        account_id=account_id,
+                        surface=surf if surf in ("feed", "posts", "company_pages") else "feed",
+                        post_urn=str(item.get("post_urn") or ""),
+                        author_name=str(item.get("author_name") or ""),
+                        author_headline=str(item.get("author_headline") or ""),
+                        body=str(item.get("body") or ""),
+                        permalink=str(item.get("permalink") or ""),
+                        likes_count=int(item.get("likes_count") or 0),
+                        source="twin_bridge",
+                    )
+                    counts["posts"] += 1
 
-        self.vault.mark_account_synced(account_id)
-        self.vault.record_audit(
-            action="sync_linkedin_surface",
-            surface=surf,
-            account_id=account_id,
-            dry_run=False,
-            status="ok",
-            summary=f"Synced LinkedIn {surf} via TWiN's Bridge",
-            details=counts,
-        )
-        return {
-            "status": "synced",
-            "connection_mode": "twin_bridge",
-            "surface": surf,
-            "account_id": account_id,
-            "synced": {k: v for k, v in counts.items() if v > 0},
-            "page_title": extracted.get("title", ""),
-            "current_url": extracted.get("url", cur_url),
-        }
+            self.vault.mark_account_synced(account_id)
+            self.vault.record_audit(
+                action="sync_linkedin_surface",
+                surface=surf,
+                account_id=account_id,
+                dry_run=False,
+                status="ok",
+                summary=f"Synced LinkedIn {surf} via TWiN's Bridge",
+                details=counts,
+            )
+            return {
+                "status": "synced",
+                "connection_mode": "twin_bridge",
+                "surface": surf,
+                "account_id": account_id,
+                "synced": {k: v for k, v in counts.items() if v > 0},
+                "page_title": extracted.get("title", ""),
+                "current_url": extracted.get("url", cur_url),
+            }
+        finally:
+            self._release_bridge_page(page, keep_open=keep_open)
 
     def inspect_profile(
         self,
@@ -1043,103 +1097,111 @@ class LinkedInBrowserController:
             }
 
         target_url = company_page_url or "https://www.linkedin.com/feed/"
-        _client, page, _session = self._open_bridge_page(
-            target_url,
-            surface_label="Post Composer",
-            browser_id=browser_id,
-            profile_directory=profile_directory,
-            status_text="Scheduling LinkedIn post…" if sched_info else "Publishing LinkedIn post…",
-            activate=False,
-            navigate_if_different=True,
-        )
-        if _is_login_or_checkpoint(page.url):
-            return {"status": "needs_user_login", "current_url": page.url}
+        page: Any = None
+        keep_open = False
+        try:
+            _client, page, _session = self._open_bridge_page(
+                target_url,
+                surface_label="Post Composer",
+                browser_id=browser_id,
+                profile_directory=profile_directory,
+                status_text="Scheduling LinkedIn post…" if sched_info else "Publishing LinkedIn post…",
+                activate=False,
+                navigate_if_different=True,
+            )
+            if _is_login_or_checkpoint(page.url):
+                keep_open = True
+                return {"status": "needs_user_login", "current_url": page.url}
 
-        opened_modal = self._open_post_composer(page)
-        if not self._fill_post_editor(page, body):
-            return {
-                "status": "composer_not_found",
-                "opened_modal": opened_modal,
-                "message": "Opened LinkedIn, but could not locate the active post editor. Open the post composer in Chrome and retry.",
-            }
-
-        if clean_media:
-            file_loc = page.locator('input[type="file"]').first
-            if file_loc.count() > 0:
-                file_loc.set_input_files(clean_media)
-                page.wait_for_timeout(2000)
-
-        if sched_info:
-            sched_res = self._drive_native_schedule_picker(page, sched_info)
-            if not sched_res.get("scheduled"):
+            opened_modal = self._open_post_composer(page)
+            if not self._fill_post_editor(page, body):
                 return {
-                    "status": "filled_awaiting_schedule",
-                    "schedule": sched_info,
-                    "details": sched_res,
+                    "status": "composer_not_found",
+                    "opened_modal": opened_modal,
+                    "message": "Opened LinkedIn, but could not locate the active post editor. Open the post composer in Chrome and retry.",
                 }
-            entry = self.vault.add_scheduled_post(
-                kind="post",
-                schedule_mode="native",
-                scheduled_for=sched_info["iso_utc"],
+
+            if clean_media:
+                file_loc = page.locator('input[type="file"]').first
+                if file_loc.count() > 0:
+                    file_loc.set_input_files(clean_media)
+                    page.wait_for_timeout(2000)
+
+            if sched_info:
+                sched_res = self._drive_native_schedule_picker(page, sched_info)
+                if not sched_res.get("scheduled"):
+                    keep_open = True
+                    return {
+                        "status": "filled_awaiting_schedule",
+                        "schedule": sched_info,
+                        "details": sched_res,
+                    }
+                entry = self.vault.add_scheduled_post(
+                    kind="post",
+                    schedule_mode="native",
+                    scheduled_for=sched_info["iso_utc"],
+                    body=body,
+                    media_paths=clean_media,
+                    visibility=visibility,
+                    company_page_url=company_page_url,
+                    status="scheduled_on_linkedin",
+                )
+                self.vault.record_audit(
+                    action="schedule_linkedin_post_native",
+                    surface=surface,
+                    dry_run=False,
+                    status="scheduled",
+                    summary=f"Scheduled LinkedIn post natively for {sched_info['iso_local']}",
+                )
+                return {
+                    "status": "scheduled",
+                    "schedule_mode": "native",
+                    "connection_mode": "twin_bridge",
+                    "schedule_id": entry["schedule_id"],
+                    "scheduled_for": sched_info,
+                }
+
+            submit_selectors = (
+                'button.share-actions__primary-action',
+                'button[aria-label="Post"]',
+            )
+            submitted = False
+            for sel in submit_selectors:
+                loc = page.locator(sel).first
+                if loc.count() > 0 and loc.is_enabled():
+                    loc.click()
+                    submitted = True
+                    break
+
+            if not submitted:
+                keep_open = True
+                return {
+                    "status": "filled_awaiting_submit",
+                    "message": "Filled the LinkedIn post editor cleanly, but the Post button was not enabled yet. Review and click Post in Chrome.",
+                }
+
+            post = self.vault.upsert_post(
+                surface=surface,
+                author_name="Me",
                 body=body,
-                media_paths=clean_media,
-                visibility=visibility,
-                company_page_url=company_page_url,
-                status="scheduled_on_linkedin",
+                source="twin_bridge_published",
             )
             self.vault.record_audit(
-                action="schedule_linkedin_post_native",
+                action="publish_linkedin_post",
                 surface=surface,
                 dry_run=False,
-                status="scheduled",
-                summary=f"Scheduled LinkedIn post natively for {sched_info['iso_local']}",
+                status="published",
+                summary=f"Published LinkedIn post ({len(body)} chars) via TWiN's Bridge",
             )
             return {
-                "status": "scheduled",
-                "schedule_mode": "native",
+                "status": "published",
                 "connection_mode": "twin_bridge",
-                "schedule_id": entry["schedule_id"],
-                "scheduled_for": sched_info,
+                "post_id": post["post_id"],
+                "visibility": visibility,
+                "media_count": len(clean_media),
             }
-
-        submit_selectors = (
-            'button.share-actions__primary-action',
-            'button[aria-label="Post"]',
-        )
-        submitted = False
-        for sel in submit_selectors:
-            loc = page.locator(sel).first
-            if loc.count() > 0 and loc.is_enabled():
-                loc.click()
-                submitted = True
-                break
-
-        if not submitted:
-            return {
-                "status": "filled_awaiting_submit",
-                "message": "Filled the LinkedIn post editor cleanly, but the Post button was not enabled yet. Review and click Post in Chrome.",
-            }
-
-        post = self.vault.upsert_post(
-            surface=surface,
-            author_name="Me",
-            body=body,
-            source="twin_bridge_published",
-        )
-        self.vault.record_audit(
-            action="publish_linkedin_post",
-            surface=surface,
-            dry_run=False,
-            status="published",
-            summary=f"Published LinkedIn post ({len(body)} chars) via TWiN's Bridge",
-        )
-        return {
-            "status": "published",
-            "connection_mode": "twin_bridge",
-            "post_id": post["post_id"],
-            "visibility": visibility,
-            "media_count": len(clean_media),
-        }
+        finally:
+            self._release_bridge_page(page, keep_open=keep_open)
 
     def upload_video_post(
         self,
@@ -1250,155 +1312,163 @@ class LinkedInBrowserController:
             }
 
         target_url = company_page_url or "https://www.linkedin.com/feed/"
-        _client, page, _session = self._open_bridge_page(
-            target_url,
-            surface_label="Video Uploader",
-            browser_id=browser_id,
-            profile_directory=profile_directory,
-            status_text=f"Uploading video ({vid_meta['size_mb']} MB)…",
-            activate=False,
-            navigate_if_different=True,
-        )
-        if _is_login_or_checkpoint(page.url):
-            return {"status": "needs_user_login", "current_url": page.url}
+        page: Any = None
+        keep_open = False
+        try:
+            _client, page, _session = self._open_bridge_page(
+                target_url,
+                surface_label="Video Uploader",
+                browser_id=browser_id,
+                profile_directory=profile_directory,
+                status_text=f"Uploading video ({vid_meta['size_mb']} MB)…",
+                activate=False,
+                navigate_if_different=True,
+            )
+            if _is_login_or_checkpoint(page.url):
+                keep_open = True
+                return {"status": "needs_user_login", "current_url": page.url}
 
-        self._open_post_composer(page)
+            self._open_post_composer(page)
 
-        # Open LinkedIn's Video / Media attachment dialog
-        for sel in (
-            'button[aria-label*="Add a video"]',
-            'button[aria-label*="Add media"]',
-            'button[aria-label*="Video"]',
-        ):
-            loc = page.locator(sel).first
-            if loc.count() > 0:
-                loc.click()
-                page.wait_for_timeout(800)
-                break
-
-        file_input = page.locator('input[type="file"][accept*="video"], input[type="file"]').first
-        if file_input.count() == 0:
-            return {
-                "status": "video_input_not_found",
-                "message": "Could not locate LinkedIn's video file input. Open the Media/Video picker in Chrome and retry.",
-            }
-        # Uses TWiN's Bridge cdp.set_file_input_files (supports large video files >50 MB cleanly!)
-        file_input.set_input_files([vid_meta["path"]])
-
-        # Wait for LinkedIn's video upload & transcoding to enable Next/Done
-        deadline = time.monotonic() + max(15, int(upload_timeout_sec))
-        done_clicked = False
-        while time.monotonic() < deadline:
-            page.wait_for_timeout(1200)
-            # Attach optional thumbnail / captions / title inside LinkedIn's video edit modal if visible
-            if video_title:
-                title_loc = page.locator('input[placeholder*="title" i], input[aria-label*="Video title" i]').first
-                if title_loc.count() > 0:
-                    try:
-                        title_loc.fill(video_title)
-                        video_title = ""
-                    except Exception:
-                        pass
-            if srt_meta:
-                srt_loc = page.locator('input[type="file"][accept*=".srt" i], input[type="file"][accept*="subrip" i]').first
-                if srt_loc.count() > 0:
-                    try:
-                        srt_loc.set_input_files([srt_meta["path"]])
-                        srt_meta = None
-                    except Exception:
-                        pass
-            if thumb_meta:
-                th_loc = page.locator('input[type="file"][accept*="image" i]').last
-                if th_loc.count() > 0:
-                    try:
-                        th_loc.set_input_files([thumb_meta["path"]])
-                        thumb_meta = None
-                    except Exception:
-                        pass
-
-            for done_sel in (
-                'button[aria-label="Next"]',
-                'button[aria-label="Done"]',
-                'button.share-box-footer__primary-btn',
+            # Open LinkedIn's Video / Media attachment dialog
+            for sel in (
+                'button[aria-label*="Add a video"]',
+                'button[aria-label*="Add media"]',
+                'button[aria-label*="Video"]',
             ):
-                dloc = page.locator(done_sel).last
-                if dloc.count() > 0 and dloc.is_enabled():
-                    dloc.click()
-                    page.wait_for_timeout(900)
-                    done_clicked = True
+                loc = page.locator(sel).first
+                if loc.count() > 0:
+                    loc.click()
+                    page.wait_for_timeout(800)
                     break
-            if done_clicked:
-                break
 
-        if not done_clicked:
-            return {
-                "status": "upload_timeout",
-                "video": vid_meta,
-                "message": f"Video attached, but LinkedIn's upload/Next button did not become ready within {upload_timeout_sec}s. Check Chrome.",
-            }
+            file_input = page.locator('input[type="file"][accept*="video"], input[type="file"]').first
+            if file_input.count() == 0:
+                return {
+                    "status": "video_input_not_found",
+                    "message": "Could not locate LinkedIn's video file input. Open the Media/Video picker in Chrome and retry.",
+                }
+            # Uses TWiN's Bridge cdp.set_file_input_files (supports large video files >50 MB cleanly!)
+            file_input.set_input_files([vid_meta["path"]])
 
-        if body:
-            self._fill_post_editor(page, body)
+            # Wait for LinkedIn's video upload & transcoding to enable Next/Done
+            deadline = time.monotonic() + max(15, int(upload_timeout_sec))
+            done_clicked = False
+            while time.monotonic() < deadline:
+                page.wait_for_timeout(1200)
+                # Attach optional thumbnail / captions / title inside LinkedIn's video edit modal if visible
+                if video_title:
+                    title_loc = page.locator('input[placeholder*="title" i], input[aria-label*="Video title" i]').first
+                    if title_loc.count() > 0:
+                        try:
+                            title_loc.fill(video_title)
+                            video_title = ""
+                        except Exception:
+                            pass
+                if srt_meta:
+                    srt_loc = page.locator('input[type="file"][accept*=".srt" i], input[type="file"][accept*="subrip" i]').first
+                    if srt_loc.count() > 0:
+                        try:
+                            srt_loc.set_input_files([srt_meta["path"]])
+                            srt_meta = None
+                        except Exception:
+                            pass
+                if thumb_meta:
+                    th_loc = page.locator('input[type="file"][accept*="image" i]').last
+                    if th_loc.count() > 0:
+                        try:
+                            th_loc.set_input_files([thumb_meta["path"]])
+                            thumb_meta = None
+                        except Exception:
+                            pass
 
-        if sched_info:
-            sched_res = self._drive_native_schedule_picker(page, sched_info)
-            if not sched_res.get("scheduled"):
-                return {"status": "video_ready_awaiting_schedule", "schedule": sched_info, "details": sched_res}
-            entry = self.vault.add_scheduled_post(
-                kind="video_post",
-                schedule_mode="native",
-                scheduled_for=sched_info["iso_utc"],
-                title=vid_meta["name"],
-                body=body,
-                media_paths=[vid_meta["path"]],
-                visibility=visibility,
-                company_page_url=company_page_url,
-                status="scheduled_on_linkedin",
+                for done_sel in (
+                    'button[aria-label="Next"]',
+                    'button[aria-label="Done"]',
+                    'button.share-box-footer__primary-btn',
+                ):
+                    dloc = page.locator(done_sel).last
+                    if dloc.count() > 0 and dloc.is_enabled():
+                        dloc.click()
+                        page.wait_for_timeout(900)
+                        done_clicked = True
+                        break
+                if done_clicked:
+                    break
+
+            if not done_clicked:
+                return {
+                    "status": "upload_timeout",
+                    "video": vid_meta,
+                    "message": f"Video attached, but LinkedIn's upload/Next button did not become ready within {upload_timeout_sec}s. Check Chrome.",
+                }
+
+            if body:
+                self._fill_post_editor(page, body)
+
+            if sched_info:
+                sched_res = self._drive_native_schedule_picker(page, sched_info)
+                if not sched_res.get("scheduled"):
+                    keep_open = True
+                    return {"status": "video_ready_awaiting_schedule", "schedule": sched_info, "details": sched_res}
+                entry = self.vault.add_scheduled_post(
+                    kind="video_post",
+                    schedule_mode="native",
+                    scheduled_for=sched_info["iso_utc"],
+                    title=vid_meta["name"],
+                    body=body,
+                    media_paths=[vid_meta["path"]],
+                    visibility=visibility,
+                    company_page_url=company_page_url,
+                    status="scheduled_on_linkedin",
+                )
+                return {
+                    "status": "scheduled",
+                    "schedule_mode": "native",
+                    "connection_mode": "twin_bridge",
+                    "schedule_id": entry["schedule_id"],
+                    "video": vid_meta,
+                    "scheduled_for": sched_info,
+                }
+
+            submitted = False
+            for sel in ('button.share-actions__primary-action', 'button[aria-label="Post"]'):
+                loc = page.locator(sel).first
+                if loc.count() > 0 and loc.is_enabled():
+                    loc.click()
+                    submitted = True
+                    break
+            if not submitted:
+                keep_open = True
+                return {
+                    "status": "video_ready_awaiting_submit",
+                    "video": vid_meta,
+                    "message": "Video uploaded and commentary filled, awaiting final Post click in Chrome.",
+                }
+
+            post = self.vault.upsert_post(
+                surface=surface,
+                post_type="video",
+                author_name="Me",
+                body=body or vid_meta["name"],
+                media_urls=[vid_meta["path"]],
+                source="twin_bridge_video",
+            )
+            self.vault.record_audit(
+                action="upload_linkedin_video_post",
+                surface=surface,
+                dry_run=False,
+                status="published",
+                summary=f"Published LinkedIn video post ({vid_meta['name']}, {vid_meta['size_mb']} MB)",
             )
             return {
-                "status": "scheduled",
-                "schedule_mode": "native",
+                "status": "published",
                 "connection_mode": "twin_bridge",
-                "schedule_id": entry["schedule_id"],
+                "post_id": post["post_id"],
                 "video": vid_meta,
-                "scheduled_for": sched_info,
             }
-
-        submitted = False
-        for sel in ('button.share-actions__primary-action', 'button[aria-label="Post"]'):
-            loc = page.locator(sel).first
-            if loc.count() > 0 and loc.is_enabled():
-                loc.click()
-                submitted = True
-                break
-        if not submitted:
-            return {
-                "status": "video_ready_awaiting_submit",
-                "video": vid_meta,
-                "message": "Video uploaded and commentary filled, awaiting final Post click in Chrome.",
-            }
-
-        post = self.vault.upsert_post(
-            surface=surface,
-            post_type="video",
-            author_name="Me",
-            body=body or vid_meta["name"],
-            media_urls=[vid_meta["path"]],
-            source="twin_bridge_video",
-        )
-        self.vault.record_audit(
-            action="upload_linkedin_video_post",
-            surface=surface,
-            dry_run=False,
-            status="published",
-            summary=f"Published LinkedIn video post ({vid_meta['name']}, {vid_meta['size_mb']} MB)",
-        )
-        return {
-            "status": "published",
-            "connection_mode": "twin_bridge",
-            "post_id": post["post_id"],
-            "video": vid_meta,
-        }
+        finally:
+            self._release_bridge_page(page, keep_open=keep_open)
 
     def publish_article(
         self,
@@ -1474,164 +1544,171 @@ class LinkedInBrowserController:
                 ),
             }
 
-        _client, page, _session = self._open_bridge_page(
-            "https://www.linkedin.com/article/new/",
-            surface_label="Article Editor",
-            browser_id=browser_id,
-            profile_directory=profile_directory,
-            status_text="Composing LinkedIn Article…",
-            activate=False,
-            navigate_if_different=True,
-        )
-        if _is_login_or_checkpoint(page.url):
-            return {"status": "needs_user_login", "current_url": page.url}
-        page.wait_for_timeout(1500)
+        page: Any = None
+        keep_open = False
+        try:
+            _client, page, _session = self._open_bridge_page(
+                "https://www.linkedin.com/article/new/",
+                surface_label="Article Editor",
+                browser_id=browser_id,
+                profile_directory=profile_directory,
+                status_text="Composing LinkedIn Article…",
+                activate=False,
+                navigate_if_different=True,
+            )
+            if _is_login_or_checkpoint(page.url):
+                keep_open = True
+                return {"status": "needs_user_login", "current_url": page.url}
+            page.wait_for_timeout(1500)
 
-        # Optional Newsletter selector
-        if newsletter_name.strip():
-            page.evaluate(
+            # Optional Newsletter selector
+            if newsletter_name.strip():
+                page.evaluate(
+                    """
+                    (nlName) => {
+                      const target = String(nlName || '').toLowerCase();
+                      const btns = Array.from(document.querySelectorAll('button, [role="menuitem"], [role="option"]'));
+                      const match = btns.find(b => (b.innerText || '').toLowerCase().includes(target));
+                      if (match) match.click();
+                    }
+                    """,
+                    newsletter_name,
+                )
+
+            # Optional Cover Image upload
+            if cover_meta:
+                cover_input = page.locator('input[type="file"][accept*="image" i], input[type="file"]').first
+                if cover_input.count() > 0:
+                    cover_input.set_input_files([cover_meta["path"]])
+                    page.wait_for_timeout(2000)
+
+            # Fill Headline + Rich HTML Body inside LinkedIn's ProseMirror/Article editor
+            injected = page.evaluate(
                 """
-                (nlName) => {
-                  const target = String(nlName || '').toLowerCase();
-                  const btns = Array.from(document.querySelectorAll('button, [role="menuitem"], [role="option"]'));
-                  const match = btns.find(b => (b.innerText || '').toLowerCase().includes(target));
-                  if (match) match.click();
+                (arg) => {
+                  const titleEl =
+                    document.querySelector('textarea[placeholder*="Title" i], h1[contenteditable="true"], .article-editor-headline textarea, [data-test-article-headline]');
+                  let titleOk = false;
+                  if (titleEl) {
+                    titleEl.focus();
+                    if (titleEl.tagName === 'TEXTAREA' || titleEl.tagName === 'INPUT') {
+                      const proto = titleEl.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                      const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+                      if (desc && desc.set) desc.set.call(titleEl, arg.title);
+                      else titleEl.value = arg.title;
+                    } else {
+                      titleEl.innerText = arg.title;
+                    }
+                    titleEl.dispatchEvent(new Event('input', { bubbles: true }));
+                    titleEl.dispatchEvent(new Event('change', { bubbles: true }));
+                    titleOk = true;
+                  }
+                  const bodyEl =
+                    document.querySelector('.ProseMirror[contenteditable="true"], div.article-editor-content [contenteditable="true"], div[role="textbox"][contenteditable="true"]');
+                  let bodyOk = false;
+                  if (bodyEl) {
+                    bodyEl.focus();
+                    bodyEl.innerHTML = arg.html;
+                    bodyEl.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste' }));
+                    bodyOk = true;
+                  }
+                  return { titleOk, bodyOk, url: location.href };
                 }
                 """,
-                newsletter_name,
-            )
+                {"title": title.strip(), "html": rendered_html},
+            ) or {}
 
-        # Optional Cover Image upload
-        if cover_meta:
-            cover_input = page.locator('input[type="file"][accept*="image" i], input[type="file"]').first
-            if cover_input.count() > 0:
-                cover_input.set_input_files([cover_meta["path"]])
-                page.wait_for_timeout(2000)
-
-        # Fill Headline + Rich HTML Body inside LinkedIn's ProseMirror/Article editor
-        injected = page.evaluate(
-            """
-            (arg) => {
-              const titleEl =
-                document.querySelector('textarea[placeholder*="Title" i], h1[contenteditable="true"], .article-editor-headline textarea, [data-test-article-headline]');
-              let titleOk = false;
-              if (titleEl) {
-                titleEl.focus();
-                if (titleEl.tagName === 'TEXTAREA' || titleEl.tagName === 'INPUT') {
-                  const proto = titleEl.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-                  const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-                  if (desc && desc.set) desc.set.call(titleEl, arg.title);
-                  else titleEl.value = arg.title;
-                } else {
-                  titleEl.innerText = arg.title;
+            if not injected.get("titleOk") and not injected.get("bodyOk"):
+                return {
+                    "status": "article_editor_not_found",
+                    "current_url": page.url,
+                    "message": "Opened LinkedIn Article Editor, but could not detect the headline/body inputs. Ensure the author dialog is dismissed in Chrome and retry.",
                 }
-                titleEl.dispatchEvent(new Event('input', { bubbles: true }));
-                titleEl.dispatchEvent(new Event('change', { bubbles: true }));
-                titleOk = true;
-              }
-              const bodyEl =
-                document.querySelector('.ProseMirror[contenteditable="true"], div.article-editor-content [contenteditable="true"], div[role="textbox"][contenteditable="true"]');
-              let bodyOk = false;
-              if (bodyEl) {
-                bodyEl.focus();
-                bodyEl.innerHTML = arg.html;
-                bodyEl.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste' }));
-                bodyOk = true;
-              }
-              return { titleOk, bodyOk, url: location.href };
-            }
-            """,
-            {"title": title.strip(), "html": rendered_html},
-        ) or {}
 
-        if not injected.get("titleOk") and not injected.get("bodyOk"):
-            return {
-                "status": "article_editor_not_found",
-                "current_url": page.url,
-                "message": "Opened LinkedIn Article Editor, but could not detect the headline/body inputs. Ensure the author dialog is dismissed in Chrome and retry.",
-            }
+            page.wait_for_timeout(1500)
+            if save_as_linkedin_draft:
+                post = self.vault.upsert_post(
+                    surface="posts",
+                    post_type="article_draft",
+                    author_name="Me",
+                    author_headline=title.strip(),
+                    body=body_markdown,
+                    permalink=page.url,
+                    source="twin_bridge_article_draft",
+                )
+                self.vault.record_audit(
+                    action="publish_linkedin_article",
+                    surface="posts",
+                    dry_run=False,
+                    status="saved_as_linkedin_draft",
+                    summary=f"Saved LinkedIn Article draft: {title.strip()[:80]}",
+                )
+                return {
+                    "status": "saved_as_linkedin_draft",
+                    "connection_mode": "twin_bridge",
+                    "post_id": post["post_id"],
+                    "article_url": page.url,
+                    "title": title.strip(),
+                    "word_count": word_count,
+                    "injected": injected,
+                }
 
-        page.wait_for_timeout(1500)
-        if save_as_linkedin_draft:
+            # Live publish: click Next -> optional commentary -> Publish
+            for sel in ('button[aria-label="Next"]', 'button:has-text("Next")', 'button.article-editor-nav__publish-btn'):
+                loc = page.locator(sel).first
+                if loc.count() > 0 and loc.is_enabled():
+                    loc.click()
+                    page.wait_for_timeout(1000)
+                    break
+
+            if publish_commentary.strip():
+                self._fill_post_editor(page, publish_commentary.strip())
+                page.wait_for_timeout(400)
+
+            published = False
+            for sel in ('button[aria-label="Publish"]', 'button:has-text("Publish")', 'button.share-actions__primary-action'):
+                loc = page.locator(sel).last
+                if loc.count() > 0 and loc.is_enabled():
+                    loc.click()
+                    page.wait_for_timeout(1200)
+                    published = True
+                    break
+
+            if not published:
+                keep_open = True
+                return {
+                    "status": "article_ready_awaiting_publish",
+                    "article_url": page.url,
+                    "title": title.strip(),
+                    "message": "Article content injected cleanly, awaiting final Publish click in Chrome.",
+                }
+
             post = self.vault.upsert_post(
                 surface="posts",
-                post_type="article_draft",
+                post_type="article",
                 author_name="Me",
                 author_headline=title.strip(),
                 body=body_markdown,
                 permalink=page.url,
-                source="twin_bridge_article_draft",
+                source="twin_bridge_article",
             )
             self.vault.record_audit(
                 action="publish_linkedin_article",
                 surface="posts",
                 dry_run=False,
-                status="saved_as_linkedin_draft",
-                summary=f"Saved LinkedIn Article draft: {title.strip()[:80]}",
+                status="published",
+                summary=f"Published LinkedIn Article: {title.strip()[:80]}",
             )
             return {
-                "status": "saved_as_linkedin_draft",
+                "status": "published",
                 "connection_mode": "twin_bridge",
                 "post_id": post["post_id"],
                 "article_url": page.url,
                 "title": title.strip(),
                 "word_count": word_count,
-                "injected": injected,
             }
-
-        # Live publish: click Next -> optional commentary -> Publish
-        for sel in ('button[aria-label="Next"]', 'button:has-text("Next")', 'button.article-editor-nav__publish-btn'):
-            loc = page.locator(sel).first
-            if loc.count() > 0 and loc.is_enabled():
-                loc.click()
-                page.wait_for_timeout(1000)
-                break
-
-        if publish_commentary.strip():
-            self._fill_post_editor(page, publish_commentary.strip())
-            page.wait_for_timeout(400)
-
-        published = False
-        for sel in ('button[aria-label="Publish"]', 'button:has-text("Publish")', 'button.share-actions__primary-action'):
-            loc = page.locator(sel).last
-            if loc.count() > 0 and loc.is_enabled():
-                loc.click()
-                page.wait_for_timeout(1200)
-                published = True
-                break
-
-        if not published:
-            return {
-                "status": "article_ready_awaiting_publish",
-                "article_url": page.url,
-                "title": title.strip(),
-                "message": "Article content injected cleanly, awaiting final Publish click in Chrome.",
-            }
-
-        post = self.vault.upsert_post(
-            surface="posts",
-            post_type="article",
-            author_name="Me",
-            author_headline=title.strip(),
-            body=body_markdown,
-            permalink=page.url,
-            source="twin_bridge_article",
-        )
-        self.vault.record_audit(
-            action="publish_linkedin_article",
-            surface="posts",
-            dry_run=False,
-            status="published",
-            summary=f"Published LinkedIn Article: {title.strip()[:80]}",
-        )
-        return {
-            "status": "published",
-            "connection_mode": "twin_bridge",
-            "post_id": post["post_id"],
-            "article_url": page.url,
-            "title": title.strip(),
-            "word_count": word_count,
-        }
+        finally:
+            self._release_bridge_page(page, keep_open=keep_open)
 
     def run_due_scheduled_posts(self, *, dry_run: bool = False) -> dict[str, Any]:
         """Publish any due entries from the local delayed-post queue via TWiN's Bridge."""
@@ -1722,55 +1799,61 @@ class LinkedInBrowserController:
             if recipient_or_thread.startswith("http")
             else "https://www.linkedin.com/messaging/"
         )
-        _client, page, _session = self._open_bridge_page(
-            target_url,
-            surface_label="Messaging",
-            browser_id=browser_id,
-            profile_directory=profile_directory,
-            status_text="Sending LinkedIn message…",
-            activate=False,
-            navigate_if_different=True,
-        )
-        if _is_login_or_checkpoint(page.url):
-            return {"status": "needs_user_login", "current_url": page.url}
+        page: Any = None
+        keep_open = False
+        try:
+            _client, page, _session = self._open_bridge_page(
+                target_url,
+                surface_label="Messaging",
+                browser_id=browser_id,
+                profile_directory=profile_directory,
+                status_text="Sending LinkedIn message…",
+                activate=False,
+                navigate_if_different=True,
+            )
+            if _is_login_or_checkpoint(page.url):
+                keep_open = True
+                return {"status": "needs_user_login", "current_url": page.url}
 
-        composer_selectors = (
-            'div.msg-form__contenteditable[contenteditable="true"]',
-            'div[role="textbox"][aria-label*="Write a message"]',
-            'div[role="textbox"][contenteditable="true"]',
-        )
-        sent = False
-        for sel in composer_selectors:
-            loc = page.locator(sel).last
-            if loc.count() > 0:
-                loc.click()
-                loc.fill(body)
-                send_btn = page.locator('button.msg-form__send-button, button[type="submit"].msg-form__send-btn').last
-                if send_btn.count() > 0 and send_btn.is_enabled():
-                    send_btn.click()
-                else:
-                    page.keyboard.press("Enter")
-                sent = True
-                break
+            composer_selectors = (
+                'div.msg-form__contenteditable[contenteditable="true"]',
+                'div[role="textbox"][aria-label*="Write a message"]',
+                'div[role="textbox"][contenteditable="true"]',
+            )
+            sent = False
+            for sel in composer_selectors:
+                loc = page.locator(sel).last
+                if loc.count() > 0:
+                    loc.click()
+                    loc.fill(body)
+                    send_btn = page.locator('button.msg-form__send-button, button[type="submit"].msg-form__send-btn').last
+                    if send_btn.count() > 0 and send_btn.is_enabled():
+                        send_btn.click()
+                    else:
+                        page.keyboard.press("Enter")
+                    sent = True
+                    break
 
-        if not sent:
+            if not sent:
+                return {
+                    "status": "composer_not_found",
+                    "message": "Opened LinkedIn Messaging, but could not locate an active message box. Open the target thread in Chrome and retry.",
+                }
+
+            self.vault.record_audit(
+                action="send_linkedin_message",
+                surface="messaging",
+                dry_run=False,
+                status="sent",
+                summary=f"Sent LinkedIn message to {recipient_or_thread}",
+            )
             return {
-                "status": "composer_not_found",
-                "message": "Opened LinkedIn Messaging, but could not locate an active message box. Open the target thread in Chrome and retry.",
+                "status": "sent",
+                "connection_mode": "twin_bridge",
+                "recipient_or_thread": recipient_or_thread,
             }
-
-        self.vault.record_audit(
-            action="send_linkedin_message",
-            surface="messaging",
-            dry_run=False,
-            status="sent",
-            summary=f"Sent LinkedIn message to {recipient_or_thread}",
-        )
-        return {
-            "status": "sent",
-            "connection_mode": "twin_bridge",
-            "recipient_or_thread": recipient_or_thread,
-        }
+        finally:
+            self._release_bridge_page(page, keep_open=keep_open)
 
     def comment_on_post(
         self,
@@ -1814,43 +1897,50 @@ class LinkedInBrowserController:
                 "instruction": "Confirm exact post URL and comment text, then re-call with dry_run=False, confirm=True.",
             }
 
-        _client, page, _session = self._open_bridge_page(
-            post_url,
-            surface_label="Comments",
-            browser_id=browser_id,
-            profile_directory=profile_directory,
-            status_text="Posting comment…",
-            activate=False,
-            navigate_if_different=True,
-        )
-        if _is_login_or_checkpoint(page.url):
-            return {"status": "needs_user_login", "current_url": page.url}
+        page: Any = None
+        keep_open = False
+        try:
+            _client, page, _session = self._open_bridge_page(
+                post_url,
+                surface_label="Comments",
+                browser_id=browser_id,
+                profile_directory=profile_directory,
+                status_text="Posting comment…",
+                activate=False,
+                navigate_if_different=True,
+            )
+            if _is_login_or_checkpoint(page.url):
+                keep_open = True
+                return {"status": "needs_user_login", "current_url": page.url}
 
-        comment_box = page.locator('div.comments-comment-box__form div[role="textbox"][contenteditable="true"], div.ql-editor[contenteditable="true"]').first
-        if comment_box.count() == 0:
-            return {
-                "status": "comment_box_not_found",
-                "post_url": post_url,
-                "message": "Could not find an open LinkedIn comment input on the target post.",
-            }
-        comment_box.click()
-        comment_box.fill(comment_text)
-        submit_btn = page.locator('button.comments-comment-box__submit-button, button.comments-comment-box__submit-button--cr').first
-        if submit_btn.count() > 0 and submit_btn.is_enabled():
-            submit_btn.click()
-        else:
-            return {
-                "status": "filled_awaiting_submit",
-                "post_url": post_url,
-                "message": "Filled comment box, awaiting manual Post click.",
-            }
+            comment_box = page.locator('div.comments-comment-box__form div[role="textbox"][contenteditable="true"], div.ql-editor[contenteditable="true"]').first
+            if comment_box.count() == 0:
+                return {
+                    "status": "comment_box_not_found",
+                    "post_url": post_url,
+                    "message": "Could not find an open LinkedIn comment input on the target post.",
+                }
+            comment_box.click()
+            comment_box.fill(comment_text)
+            submit_btn = page.locator('button.comments-comment-box__submit-button, button.comments-comment-box__submit-button--cr').first
+            if submit_btn.count() > 0 and submit_btn.is_enabled():
+                submit_btn.click()
+            else:
+                keep_open = True
+                return {
+                    "status": "filled_awaiting_submit",
+                    "post_url": post_url,
+                    "message": "Filled comment box, awaiting manual Post click.",
+                }
 
-        self.vault.upsert_comment(post_url=post_url, author_name="Me", body=comment_text, source="twin_bridge")
-        self.vault.record_audit(
-            action="comment_on_linkedin_post",
-            surface="posts",
-            dry_run=False,
-            status="commented",
-            summary=f"Commented on LinkedIn post {post_url}",
-        )
-        return {"status": "commented", "post_url": post_url, "connection_mode": "twin_bridge"}
+            self.vault.upsert_comment(post_url=post_url, author_name="Me", body=comment_text, source="twin_bridge")
+            self.vault.record_audit(
+                action="comment_on_linkedin_post",
+                surface="posts",
+                dry_run=False,
+                status="commented",
+                summary=f"Commented on LinkedIn post {post_url}",
+            )
+            return {"status": "commented", "post_url": post_url, "connection_mode": "twin_bridge"}
+        finally:
+            self._release_bridge_page(page, keep_open=keep_open)

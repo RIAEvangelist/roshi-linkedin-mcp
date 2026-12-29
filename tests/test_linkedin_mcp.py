@@ -447,3 +447,122 @@ def test_linkedin_video_upload_validation_dry_run_and_local_schedule(tmp_env: di
     assert queued["status"] == "scheduled_local_queue"
     assert queued["entry"]["kind"] == "video_post"
     assert queued["entry"]["extra"]["captions_srt_path"].endswith("captions.srt")
+
+
+def test_bridge_page_cleanup_closes_opened_tabs_and_preserves_reused_or_prompt_tabs(
+    tmp_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import linkedin_mcp.live_browser as lb
+
+    class _FakePage:
+        def __init__(self, url: str = "https://www.linkedin.com/feed/", *, fail_goto: bool = False) -> None:
+            self.url = url
+            self._fail_goto = fail_goto
+            self.clear_calls = 0
+            self.close_calls = 0
+
+        def goto(self, url: str) -> None:
+            if self._fail_goto:
+                raise RuntimeError("navigation failed")
+            self.url = url
+
+        def wait_for_timeout(self, ms: int) -> None:
+            return None
+
+        def evaluate(self, script: str, arg: Any = None) -> dict[str, Any]:
+            return {
+                "url": self.url,
+                "title": "LinkedIn",
+                "name": "Jane Doe",
+                "headline": "Engineer",
+                "profile_url": "https://www.linkedin.com/in/jane-doe/",
+                "items": [],
+            }
+
+        def locator(self, sel: str) -> Any:
+            class _Loc:
+                first = property(lambda s: s)
+                last = property(lambda s: s)
+
+                def count(s) -> int:
+                    return 0
+
+            return _Loc()
+
+        def clear_indicator(self) -> None:
+            self.clear_calls += 1
+
+        def close(self) -> None:
+            self.close_calls += 1
+
+    class _FakeClient:
+        def __init__(self, page: _FakePage, *, opened_new: bool) -> None:
+            self.page = page
+            self.opened_new = opened_new
+
+        def __init_args__(self) -> None:
+            pass
+
+        def open_context_and_page(self, target_url: str, **kwargs: Any) -> tuple[Any, _FakePage, bool]:
+            return object(), self.page, self.opened_new
+
+    vault = LinkedInVault(vault_dir=tmp_env["vault"], config_dir=tmp_env["state"], exports_dir=tmp_env["exports"])
+    ctrl = LinkedInBrowserController(vault=vault, config_dir=tmp_env["state"])
+
+    # 1. Newly opened tab is cleared + closed after sync_surface succeeds
+    opened_page = _FakePage()
+    monkeypatch.setattr(ctrl, "_resolve_target", lambda **kw: ("chrome", "Default"))
+    monkeypatch.setattr(
+        lb,
+        "ensure_twin_bridge_session",
+        lambda *a, **kw: {"session_id": "s1", "browser": "chrome", "profile_directory": "Default"},
+    )
+    monkeypatch.setattr(
+        lb,
+        "TwinBridgeClient",
+        lambda **kw: _FakeClient(opened_page, opened_new=True),
+    )
+
+    res = ctrl.sync_surface("feed")
+    assert res["status"] == "synced"
+    assert getattr(opened_page, "_opened_by_bridge") is True
+    assert opened_page.clear_calls == 1
+    assert opened_page.close_calls == 1
+
+    # 2. Reused existing tab clears indicator on connect_session without closing the user's tab
+    reused_page = _FakePage("https://www.linkedin.com/feed/")
+    monkeypatch.setattr(lb, "TwinBridgeClient", lambda **kw: _FakeClient(reused_page, opened_new=False))
+    conn = ctrl.connect_session(surface="feed")
+    assert conn["status"] == "connected"
+    assert getattr(reused_page, "_opened_by_bridge") is False
+    assert reused_page.clear_calls == 1
+    assert reused_page.close_calls == 0
+
+    # 3. Newly opened tab reaching login checkpoint clears indicator but stays open for human login
+    login_page = _FakePage("https://www.linkedin.com/login")
+    monkeypatch.setattr(lb, "TwinBridgeClient", lambda **kw: _FakeClient(login_page, opened_new=True))
+    monkeypatch.setattr(lb, "notify_speech", lambda *a, **kw: None)
+    login_res = ctrl.connect_session(surface="feed")
+    assert login_res["status"] == "needs_user_login"
+    assert login_page.clear_calls == 1
+    assert login_page.close_calls == 0
+
+    # 4. Newly opened tab awaiting manual Post click stays open (indicator cleared)
+    draft_page = _FakePage("https://www.linkedin.com/feed/")
+    monkeypatch.setattr(lb, "TwinBridgeClient", lambda **kw: _FakeClient(draft_page, opened_new=True))
+    monkeypatch.setattr(ctrl, "_open_post_composer", lambda p: True)
+    monkeypatch.setattr(ctrl, "_fill_post_editor", lambda p, body: True)
+    await_res = ctrl.publish_browser_post(body="Check manually before posting", dry_run=False, confirm=True)
+    assert await_res["status"] == "filled_awaiting_submit"
+    assert draft_page.clear_calls == 1
+    assert draft_page.close_calls == 0
+
+    # 5. Exception inside _open_bridge_page navigation still clears & closes newly opened tab
+    broken_page = _FakePage("https://www.linkedin.com/feed/", fail_goto=True)
+    monkeypatch.setattr(lb, "TwinBridgeClient", lambda **kw: _FakeClient(broken_page, opened_new=True))
+    sync_err = ctrl.sync_surface("notifications")
+    assert sync_err["status"] == "sync_unavailable"
+    assert broken_page.clear_calls == 1
+    assert broken_page.close_calls == 1
+
